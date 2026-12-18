@@ -39,7 +39,7 @@ else:
 """
 
 
-def _preview(plan):
+def _preview(plan, explain=False):
     """Project only IDs and scheduling decisions, never the underlying task text."""
     batches = []
     for n, task in enumerate(plan["tasks"], plan["first"]):
@@ -52,6 +52,13 @@ def _preview(plan):
             "weights": {m["id"]: m.get("weight", 1) for m in modules},
             "min_turns": min_turns(task, paos=plan["adapter"] == "paos"),
         })
+        if modules and (explain or plan["pool"].get("prioritize") or "contracts" in task
+                        or "test_policy" in plan or "context_policy" in plan
+                        or any({"acceptance", "kind", "consumes"} & m.keys() for m in modules)):
+            from .graph import insights
+            batches[-1]["insights"] = insights(task, plan["pool"])
+        if "reconcile_policy" in plan:
+            batches[-1]["turns_with_reconciliation"] = batches[-1]["min_turns"] + 2
     return {"launched": False, "pool": plan.get("pool"), "batches": batches}
 
 
@@ -64,7 +71,10 @@ def cli(argv=None):
     parser.add_argument("--batch", type=int, help="Metrics for a local batch (default latest)")
     parser.add_argument("--limit", type=int, help="History rows to display (default 30)")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild local reports from journals")
+    parser.add_argument("--explain", action="store_true", help="Explain module dependencies and parallelism")
     args = parser.parse_args(argv)
+    if args.explain and args.command != "plan":
+        parser.error("--explain requires plan")
     if args.batch is not None and (args.command != "metrics" or args.batch < 1):
         parser.error("--batch requires metrics and a positive batch number")
     if (args.limit is not None or args.rebuild) and args.command != "history":
@@ -75,7 +85,7 @@ def cli(argv=None):
         parser.error("--through does not apply to local reports")
     plan = parse(args.profile)
     if args.command == "plan":
-        print(json.dumps(_preview(plan), indent=2))
+        print(json.dumps(_preview(plan, args.explain), indent=2))
         return
     repo, first = plan["repo"], plan["first"]
     api = GitHub(repo, plan["branch"], plan["known_prs"])

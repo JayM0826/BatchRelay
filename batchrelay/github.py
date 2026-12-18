@@ -1,11 +1,26 @@
 """GitHub.com transport and checks. Only the coordinator uses this module."""
 
+from datetime import datetime
 import json
 import os
 import re
 import subprocess
 import tempfile
 from urllib.parse import quote, urlencode
+
+
+_CI_REQUESTS = 64  # One poll across PR identity, workflow pages and all job pages.
+
+
+def _seconds(start, end):
+    """GitHub timestamps are offset-aware. Never estimate missing or reversed times."""
+    try:
+        a, b = datetime.fromisoformat(start), datetime.fromisoformat(end)
+        if a.tzinfo and b.tzinfo and b >= a:
+            return (b - a).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
 
 
 def _require(condition, message):
@@ -79,6 +94,9 @@ class GitHub:
         self._actor_id = None
         self._evidence: dict[tuple[str, str], list[str]] = {}
         self.links: dict[str, list[str]] = {}
+        self.observe_ci = self._observer = None
+        self._observations = {}
+        self._attempts = {}
 
     def _request(self, method, path, body=None):
         if self._token is None:
@@ -107,23 +125,38 @@ class GitHub:
         _require(isinstance(result, expected), "Unexpected GitHub response")
         return result
 
-    def _pages(self, path, key=None, **filters):
+    def _pages(self, path, key=None, *, budget=None, **filters):
         # Filtered Actions searches cap results at 1,000. Never accept a partial view.
         seen = set()
+        total = None
         for page in range(1, 11):
+            if budget is not None:
+                _require(next(budget, None) is not None, "CI poll request budget exceeded")
             query = urlencode(dict(filters, per_page=100, page=page))
             result = self._request("GET", f"{path}?{query}")
             entries = result.get(key) if key is not None else result
-            _require(isinstance(entries, list), "Expected a GitHub collection")
+            _require(isinstance(entries, list) and len(entries) <= 100, "Invalid GitHub collection")
+            if key:
+                count = result.get("total_count")
+                _require(type(count) is int and 0 <= count <= 1000 and total in (None, count),
+                         "Inconsistent GitHub result count")
+                total = count
+            local = {}
             for entry in entries:
                 _require(isinstance(entry, dict), "Invalid GitHub entry")
                 identifier = _number(entry.get("id"))
+                # A repeated row on one page needs only one attempt/jobs request.
+                # Distinct IDs must still match the server count. Never hide page drift.
+                if key == "workflow_runs" and local.get(identifier) == entry:
+                    _number(entry.get("run_attempt"))
+                    continue
                 _require(identifier not in seen, "GitHub results shifted during pagination")
                 seen.add(identifier)
+                local[identifier] = entry
                 yield entry
+            # A full final page can also mean GitHub hit the filtered-results cap.
             if len(entries) < 100:
-                if key:
-                    _require(result.get("total_count") == len(seen), "Incomplete GitHub results")
+                _require(total is None or total == len(seen), "Incomplete GitHub results")
                 return
         raise RuntimeError("GitHub collection exceeds safe pagination budget")
 
@@ -216,6 +249,31 @@ class GitHub:
         else:
             self.links.pop(sha, None)
 
+    def _observe(self, run, result, jobs=()):
+        """Deduplicate measurements only. Never reuse them as approval evidence."""
+        callback = self.observe_ci
+        if callback is None:
+            return
+        if callback is not self._observer:
+            self._observer = callback
+            self._observations.clear()
+        rid, attempt = run["id"], run["run_attempt"]
+        started = run.get("run_started_at")
+        # created_at belongs to the original run even on subsequent attempts.
+        queued = _seconds(run.get("created_at"), started) if attempt == 1 else None
+        elapsed = [_seconds(started, job.get("completed_at")) for job in jobs]
+        execution = max(elapsed) if elapsed and None not in elapsed else None
+        key = run["event"], rid, attempt
+        value = result, queued, execution
+        if self._observations.get(key) == value:
+            return
+        try:
+            callback(event=run["event"], run_id=rid, attempt=attempt, result=result,
+                     queue_s=queued, execution_s=execution)
+        except Exception:
+            return  # A broken metrics sink cannot change the gate.
+        self._observations[key] = value
+
     def ci(self, sha: str, event: str, workflows: list[str], ref: str,
            number: int | None = None) -> bool:
         """Bind Actions evidence to exact commit, event, repo, branch and PR."""
@@ -226,12 +284,15 @@ class GitHub:
         _require(workflows and all(re.fullmatch(r"[\w.-]+\.ya?ml", f) for f in workflows),
                  "Expected GitHub Actions workflow filenames")
         required = {".github/workflows/" + f for f in workflows}
+        budget = iter(range(_CI_REQUESTS - int(event == "pull_request")))
         if event == "pull_request":
             pr = self.pr(_number(number))
-            _require(pr["state"] == "open" and pr["head"]["ref"] == ref
+            _require(pr["state"] == "open" and pr["draft"] is False and pr["head"]["ref"] == ref
                      and pr["head"]["sha"] == sha, "GitHub Actions PR head changed")
+            _sha(pr["base"]["sha"])
         runs = []
-        for run in self._pages("actions/runs", "workflow_runs", head_sha=sha, event=event):
+        for run in self._pages("actions/runs", "workflow_runs", budget=budget,
+                               head_sha=sha, event=event):
             if run["head_sha"] != sha or run["event"] != event or run["head_branch"] != ref:
                 continue
             if any((run.get(key) or {}).get("full_name", "").casefold() != self.slug.casefold()
@@ -240,24 +301,51 @@ class GitHub:
             if event == "pull_request":
                 # GitHub can return [] here. The live PR identity and timestamp
                 # still disallow stale checks from another life of the branch.
-                if run["created_at"] < pr["created_at"]:
+                if _seconds(pr.get("created_at"), run.get("created_at")) is None:
                     continue
                 links = run["pull_requests"]
-                if links and not any(p.get("number") == number and p["head"]["sha"] == sha
+                _require(isinstance(links, list), "Invalid GitHub Actions PR association")
+                if links and not any(_number(p.get("number")) == number
+                                     and p["head"]["sha"] == sha
+                                     and p["head"].get("ref", ref) == ref
                                      and p["base"]["ref"] == self.branch
                                      and p["base"]["sha"] == pr["base"]["sha"] for p in links):
                     continue
             runs.append(run)
-        if not _passed(runs) or not required.issubset(r["path"] for r in runs):
+        # Retain only a lower bound on attempts. A rerun invalidates old evidence,
+        # including when a subsequent poll serves a stale first attempt.
+        previous = self._attempts.setdefault((sha, event, ref, number), {})
+        ready = True
+        for run in runs:
+            rid, attempt = _number(run["id"]), _number(run["run_attempt"])
+            _require(attempt >= previous.get(rid, 0), "Stale GitHub Actions run attempt")
+            previous[rid] = attempt
+            try:
+                passed = _passed([run])
+            except RuntimeError:
+                self._observe(run, "failed")
+                raise
+            if not passed:
+                self._observe(run, "pending")
+                ready = False
+        if not ready or len(previous) != len(runs) or not required.issubset(r["path"] for r in runs):
             return False
         # A workflow can be green despite a skipped job. Inspect the current
         # attempt only and reject evidence from other attempts or commits.
         for run in runs:
             rid, attempt = _number(run["id"]), _number(run["run_attempt"])
-            jobs = list(self._pages(f"actions/runs/{rid}/attempts/{attempt}/jobs", "jobs"))
-            if not jobs or not _passed(jobs):
-                return False
-            _require(all(j["run_id"] == rid and j["run_attempt"] == attempt
+            jobs = list(self._pages(f"actions/runs/{rid}/attempts/{attempt}/jobs", "jobs",
+                                    budget=budget))
+            _require(all(_number(j["run_id"]) == rid and _number(j["run_attempt"]) == attempt
                          and j["head_sha"] == sha for j in jobs), "Stale GitHub Actions job")
+            try:
+                passed = bool(jobs) and _passed(jobs)
+            except RuntimeError:
+                self._observe(run, "failed", jobs)
+                raise
+            if not passed:
+                self._observe(run, "pending")
+                return False
+            self._observe(run, "success", jobs)
         self._record(sha, event, runs)
         return True

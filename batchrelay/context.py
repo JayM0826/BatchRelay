@@ -1,12 +1,16 @@
 """Versioned, local handoff data. The coordinator selects each authorized reference."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
 
+from . import graph
+from .config import paths as validate_paths, require
 from .state import staged
+from .vcs import _safe_path
 
 
 _LIMIT = 1024 * 1024
@@ -122,3 +126,139 @@ def publishable(report: dict) -> dict:
         else:
             result[key] = " ".join(value.split())[:600]
     return result
+
+
+def validate_policy(value: dict) -> dict:
+    """Only an explicit compact policy changes the v0.3 receipt format."""
+    require(type(value) is dict and value.get("mode") == "compact"
+            and not value.keys() - {"mode", "predecessor_chars"}, "Invalid context policy")
+    limit = value.get("predecessor_chars", 800)
+    require(type(limit) is int and 160 <= limit <= 3000, "Invalid predecessor text limit")
+    return {"mode": "compact", "predecessor_chars": limit}
+
+
+def _limit(policy):
+    if type(policy) is dict and not policy:
+        return None
+    return validate_policy(policy)["predecessor_chars"]
+
+
+def _display_paths(paths, allowed):
+    require(type(paths) is list and all(type(p) is str for p in paths)
+            and len(set(paths)) == len(paths), "Invalid changed file list")
+    result = []
+    for name in paths:
+        _safe_path(None, name)
+        if allowed is not None:
+            require(any(name.startswith(a) if a.endswith("/") else name == a for a in allowed),
+                    "Change outside predecessor scope")
+        # Count all changes, including filenames unsuitable for a prompt. Check
+        # the entire list against scope, even after the display limit is reached.
+        if (len(result) < 5 and len(name) <= 160 and re.fullmatch(r"[\w.-][\w./-]*", name)
+                and not _PRIVATE.search(name)
+                and not any(graph._DEVICE.fullmatch(part.casefold()) for part in name.split("/"))):
+            result.append(name)
+    return result
+
+
+def change_summary(paths: list[str], allowed: list[str]) -> dict:
+    """Summarize a worker's own Git delta, never the combined working tree."""
+    validate_paths(allowed)
+    selected = _display_paths(paths, allowed)
+    require(paths, "Expected a nonempty module change")
+    return {"count": len(paths), "paths": selected}
+
+
+def _shorten(report, limit, indirect):
+    if indirect:
+        report.pop("evidence")
+        limit = min(160, limit // 2)
+    # Allocate shorter fields first so a long summary cannot crowd out risks.
+    for remaining, key in enumerate(sorted(report, key=lambda k: len(report[k]))):
+        size = limit // (len(report) - remaining)
+        if len(report[key]) > size:
+            report[key] = report[key][:size-1] + "…"
+        limit -= len(report[key])
+
+
+def _revision(value):
+    require(type(value) is str and re.fullmatch("[0-9a-f]{40}", value),
+            "Invalid context commit")
+    return value
+
+
+def _receipt(receipt, limit, *, indirect=False, allowed=None):
+    require(type(receipt) is dict and type(receipt.get("report")) is dict
+            and type(receipt.get("passed")) is int and receipt["passed"] >= 0,
+            "Invalid predecessor receipt")
+    # Filter before truncating to catch secrets even at the end of long lines.
+    report = publishable(receipt["report"])
+    result = dict(report=report, passed=receipt["passed"],
+                  integrated=_revision(receipt.get("integrated")))
+    if limit is None:
+        seconds = receipt.get("seconds")
+        require(type(seconds) in (float, int) and 0 <= seconds < 10**12
+                and math.isfinite(seconds), "Invalid predecessor duration")
+        result.update(base=_revision(receipt.get("base")), head=_revision(receipt.get("head")),
+                      seconds=seconds)
+    else:
+        _shorten(report, limit, indirect)
+        if "changes" in receipt:
+            changes = receipt["changes"]
+            require(type(changes) is dict and type(changes.get("count")) is int
+                    and changes["count"] > 0 and type(changes.get("paths")) is list
+                    and len(changes["paths"]) <= min(5, changes["count"]),
+                    "Invalid predecessor changes")
+            result["changes"] = dict(count=changes["count"],
+                                     paths=_display_paths(changes["paths"], allowed))
+    return result
+
+
+def compact_summaries(summaries: dict, policy: dict) -> dict:
+    """Project verified receipts for the checkpoint or repair writer."""
+    limit = _limit(policy)
+    require(type(summaries) is dict and len(summaries) <= 32 and all(
+        type(name) is str and graph._ID.fullmatch(name) and not graph._DEVICE.fullmatch(name)
+        for name in summaries), "Invalid module summary mapping")
+    return {k: _receipt(v, limit) for k, v in summaries.items()}
+
+
+def _module_fields(module):
+    return {k: v for k, v in module.items() if k not in ("tests", "acceptance")}
+
+
+def worker_payload(assignment: dict, module: dict, base: str,
+                   predecessor_receipts: dict, policy: dict, *, paos=False) -> dict:
+    """Build a detached, module-local view from the pinned shared assignment."""
+    limit = _limit(policy)
+    require(type(assignment) is dict and type(assignment.get("task")) is dict
+            and type(module) is dict and type(module.get("id")) is str,
+            "Invalid worker assignment")
+    task, name = assignment["task"], module["id"]
+    require("modules" in task, "Missing assignment modules")
+    graph.validate_task(task, paos=paos)
+    modules = {m["id"]: m for m in task["modules"]}
+    require(name in modules and _module_fields(modules[name]) == _module_fields(module),
+            "Worker differs from pinned assignment")
+    deps = graph.schedule(task["modules"])
+    predecessors = graph.ancestors(deps, name)
+    require(type(predecessor_receipts) is dict and set(predecessors) == predecessor_receipts.keys(),
+            "Wrong predecessor receipt set")
+    receipts = {p: _receipt(predecessor_receipts[p], limit, indirect=p not in deps[name],
+                            allowed=modules[p]["allowed"]) for p in predecessors}
+
+    # PAOS brief.acceptance is required explanatory text. Only task and module
+    # acceptance arrays are private coordinator commands.
+    shared = {k: assignment[k] for k in ("batch", "repo", "base", "minutes", "brief", "identity",
+              "project_context", "previous_verified_handover", "constraints") if k in assignment}
+    selected = _module_fields(modules[name])
+    local = {k: task[k] for k in ("goal", "context", "constraints") if k in task}
+    local["allowed"] = selected["allowed"]
+    if selected.get("consumes"):
+        local["contracts"] = {k: task["contracts"][k] for k in selected["consumes"]}
+    shared.update(task=local, module=selected)
+    payload = dict(assignment=shared, module_base=_revision(base), predecessors=receipts)
+    try:
+        return json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    except (ValueError, TypeError, RecursionError):
+        raise RuntimeError("Invalid context payload") from None

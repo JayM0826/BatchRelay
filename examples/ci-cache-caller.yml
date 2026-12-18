@@ -1,0 +1,20 @@
+# Copy both examples to .github/workflows/ only on a trusted project with
+# a protected default branch named main. Keep the ordinary CI gates in place.
+# The reusable job defaults to disabled. Review the action pins before enabling.
+name: Trusted dependency checks
+"on":
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci-cache-inputs.yml
+    with:
+      enabled: true
+      # To opt in, commit ci/qemu-source.sha256 with exactly one reviewed
+      # "<64 lowercase hex digits>  qemu-X.Y.Z.tar.xz" entry. Provide a trusted
+      # ci/verify-qemu.sh that builds from $1 and tests for the host target $2.
+      # The script must run the checks on both cache hits and misses.
+      qemu: false

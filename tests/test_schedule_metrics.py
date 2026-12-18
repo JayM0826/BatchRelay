@@ -97,18 +97,19 @@ class ScheduleEvents(unittest.TestCase):
     def develop(self, failure=None):
         j = Journal(self.root, 1)
         j.metrics = self.recorder
-        task = {"modules": [{"id": "one", "allowed": ["one"], "tests": [["private-canary"]]},
-                            {"id": "two", "allowed": ["two"], "depends_on": ["one"]}]}
+        task = {"goal": "Build two modules", "allowed": ["one", "two"], "modules": [
+            {"id": "one", "goal": "Build one", "allowed": ["one"], "tests": [["private-canary"]]},
+            {"id": "two", "goal": "Build two", "allowed": ["two"], "depends_on": ["one"]}]}
         engine = SimpleNamespace(p={"pool": resources.policy(FIXED), "test_seconds": 1},
                                  is_paos=False, guard=Mock(), exe=None, test=Mock(side_effect=failure),
                                  writer=Mock(return_value={"status": "ready", "summary": "private-canary"}))
         with (redirect_stdout(StringIO()), patch.object(modules, "module_repo") as clone,
-              patch.object(modules, "integrate", return_value="integrated")):
-            j.claim(base="base", turns=1, deadline=time.time() + 60)
+              patch.object(modules, "integrate", return_value="b" * 40)):
+            j.claim(base="a" * 40, turns=1, deadline=time.time() + 60)
             ref = Context(j.dir / "context").put("assignment", {"task": task, "brief": {}})
             j.update(assignment_ref=ref)
             clone.return_value = SimpleNamespace(path=self.root, assert_clean=Mock(),
-                                                 commit=Mock(return_value="tip"))
+                                                 commit=Mock(return_value="c" * 40))
             modules.develop_modules(engine, j, object(), task)
 
     def test_module_lifecycle_and_dependency_wave_order(self):

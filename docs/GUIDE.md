@@ -2,6 +2,10 @@
 
 [Preview / 预览](#preview) · [Local trial / 本地试跑](#trial) · [GitHub setup / 接入仓库](#configure) · [Run / 运行](#operate) · [Metrics / 指标](#metrics) · [Recovery / 恢复](#recovery)
 
+**Using v0.4?** Preview the [eight-module example and upgrade steps](V0.4.md). The guide covers frozen contracts, priority, early and parallel tests, CI input caches, compact context and the one-time check for a changed base. For a scripted comparison with v0.3, see [benchmarks](../benchmarks/README.md#compare).
+
+**使用 v0.4 时**，可先查看[八模块示例和升级步骤](V0.4.md)，了解固定约定、优先派发、提前与并行测试、CI 输入缓存、紧凑上下文及一次性基线更新。与 v0.3 的脚本对比方法见[基准测试](../benchmarks/README.md#compare)。
+
 **Start offline.** The first two steps use Windows PowerShell, Python 3.11+ and Git. Open PowerShell at the root of a trusted BatchRelay source checkout containing `batchrelay/`, `examples/` and `benchmarks/`. Keep that window open to reuse the variables. No package installation, GitHub login or Codex quota is needed for these steps.
 
 **先离线体验。** 前两步只需 Windows PowerShell、Python 3.11 以上版本（含 3.11）和 Git。请在可信的 BatchRelay 源码根目录打开 PowerShell，确认能看到 `batchrelay/`、`examples/` 和 `benchmarks/`。在同一个窗口依次运行，方便复用变量。无需安装第三方 Python 包、登录 GitHub 或消耗 Codex 额度。
@@ -33,7 +37,7 @@ $demo = Join-Path ([IO.Path]::GetTempPath()) ("BatchRelay-" + [guid]::NewGuid().
 New-Item -ItemType Directory -Path $demo | Out-Null
 $preview = Join-Path $demo "parallel.json"
 Copy-Item -LiteralPath .\examples\parallel.json -Destination $preview
-python -B -m batchrelay plan "$preview"
+python -B -m batchrelay plan "$preview" --explain
 ```
 
 Look for these values in the JSON. / 在 JSON 输出中找到以下字段。
@@ -183,9 +187,9 @@ Follow `wave`, `peak_workers` and `turns`. `pr_open` means merge checks are pend
 <a id="metrics"></a>
 ### Inspect a recorded batch · 查看已有批次的指标
 
-**v0.3 phase 1** records measurements locally. After the first delivery attempt, use the same external plan. The following commands read local data without GitHub access, a Codex CLI or a login. They neither start work nor change scheduling policy.
+BatchRelay records measurements locally. After the first delivery attempt, use the same external plan. The following commands read local data without GitHub access, a Codex CLI or a login. They neither start work nor change scheduling policy.
 
-**v0.3 第一阶段**在本地记录指标。首次尝试交付后，使用同一份外部计划查询。以下命令读取本地数据，无需访问 GitHub、安装 Codex CLI 或登录，也不会启动任务或自动调整调度策略。
+BatchRelay 在本地记录指标。首次尝试交付后，使用同一份外部计划查询。以下命令读取本地数据，无需访问 GitHub、安装 Codex CLI 或登录，也不会启动任务或自动调整调度策略。
 
 ```powershell
 python -B -m batchrelay metrics "$plan" --batch 1
@@ -195,9 +199,9 @@ $metrics = Join-Path $env:LOCALAPPDATA "BatchRelay\runs\$repo\metrics"
 Get-ChildItem -LiteralPath $metrics -Recurse -Filter *.html
 ```
 
-Open `batch-001/report.html` for the timeline or `history.html` to compare batches. Check `status` for delivery and `coverage` for the evidence available. For older runs, `python -B -m batchrelay history "$plan" --limit 10 --rebuild` rebuilds the local history from preserved journals and available v0.3 events. A `legacy` record cannot show actual worker overlap. See [metrics and data handling](METRICS.md).
+Open `batch-001/report.html` for the timeline or `history.html` to compare batches. Check `status` for delivery and `coverage` for the evidence available. For older runs, `python -B -m batchrelay history "$plan" --limit 10 --rebuild` rebuilds the local history from preserved journals and available events from v0.3 onward. A `legacy` record cannot show actual worker overlap. See [metrics and data handling](METRICS.md).
 
-打开 `batch-001/report.html` 查看时间线，或打开 `history.html` 对比各批。用 `status` 核对交付结果，用 `coverage` 判断数据完整性。已有旧批次时，运行 `python -B -m batchrelay history "$plan" --limit 10 --rebuild` 可从保留的日志和现有 v0.3 事件重建本地历史。标记为 `legacy` 的旧记录无法还原开发会话的实际重叠时长。详见[指标与数据管理](METRICS.md)。
+打开 `batch-001/report.html` 查看时间线，或打开 `history.html` 对比各批。用 `status` 核对交付结果，用 `coverage` 判断数据完整性。已有旧批次时，运行 `python -B -m batchrelay history "$plan" --limit 10 --rebuild` 可从保留的日志和已有的 v0.3 及后续版本事件重建本地历史。标记为 `legacy` 的旧记录无法还原开发会话的实际重叠时长。详见[指标与数据管理](METRICS.md)。
 
 <a id="recovery"></a>
 ## 5. Stop and recover · 停止与恢复
@@ -210,6 +214,7 @@ To request a stop, run `python -B -m batchrelay stop "$plan"` in the second wind
 | --- | --- |
 | Plan rejected / 计划被拒 | Move the copy outside every Git checkout. Check nested paths, dependencies, duplicate IDs and the call budget. / 将副本放在所有 Git 工作区之外，检查路径范围、依赖关系、重复编号与调用预算。 |
 | `doctor` stops / 预检失败 | Verify native CLI login, sandbox, noninteractive Git access, exact SHA, workflow filenames and job results. Resolve unknown PRs, open BatchRelay issues or blocking labels. / 检查原生 CLI 登录、沙箱、免交互 Git 凭据、提交版本、工作流文件名和作业结果。核实未识别的 PR、尚未关闭的批次议题或阻塞标签。 |
+| Changed base / 基线变化 | The [one-time exception](V0.4.md) requires prior authorization and applies only at the approved, pre-push checkpoint. Otherwise inspect the journal and GitHub before planning a new batch. / [一次性例外](V0.4.md)须事先授权，仅在审核通过、尚未推送的检查点适用。其他情况需先核查日志和 GitHub 状态，再安排新批次。 |
 | `claimed`, `verified` | After fixing preflight, recovery can retry intake within the original deadline. / 排除预检问题后，可在原截止时间内恢复接单。 |
 | `reported` | One recovery is possible for an explicitly blocked single-writer draft before commit. / 只有单写入者在提交前明确报告阻塞的草稿，才允许恢复一次。 |
 | `pr_open`, `merging`, `merged`, `handover` | Check the PR, branch, actual merge and Actions. Recovery reconciles available evidence. It never resends an uncertain merge request. / 先检查 PR、分支、实际合并及 Actions。恢复时会核对已有证据。合并结果不明时不会再次发送合并请求。 |

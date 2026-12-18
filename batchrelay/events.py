@@ -31,17 +31,22 @@ _EVENTS = {
     "ready": "module wave weight",
     "dispatch": "module wave weight",
     "capacity": "wave active queued capacity reason cpu_percent free_mib",
+    "ci": "event run_id attempt result queue_s execution_s",
+    "reconcile": "changed",
 }
 _REQUIRED = {
     "turn": {"role"}, "usage": {"role"}, "stage": {"stage"}, "review": {"verdict"},
     "module": {"module"}, "ready": {"module"}, "dispatch": {"module"},
     "prepare": {"module"}, "integrate": {"module"}, "capacity": {"active", "queued", "reason"},
+    "ci": {"event", "run_id", "attempt", "result"}, "reconcile": {"changed"},
 }
 _ENUMS = {
     "role": "worker reviewer integrator repair developer",
     "mode": "live production scripted",
-    "scope": "module candidate",
-    "stage": "intake publish pr_wait merge main_wait handover repair draft_retry test_suite review",
+    "scope": "module candidate early",
+    "stage": "intake publish pr_wait merge main_wait handover repair draft_retry test_suite review reconcile",
+    "event": "push pull_request",
+    "result": "pending success failed",
     "verdict": "approve reject",
     "stop": "complete error timeout cancelled stopped interrupted",
     "capacity": "available pool cpu memory budget probe weight dependencies",
@@ -73,7 +78,11 @@ def _valid(kind, fields, span):
             valid = type(value) is bool
         elif key == "cpu_percent":
             valid = _number(value) and value <= 100
-        elif key in ("role", "mode", "scope", "stage", "verdict", "reason"):
+        elif key in ("queue_s", "execution_s"):
+            valid = value is None or _number(value)
+        elif kind == "ci" and key in ("run_id", "attempt"):
+            valid = _count(value) and value > 0
+        elif key in ("role", "mode", "scope", "stage", "verdict", "reason", "event", "result"):
             options = _ENUMS[kind if key == "reason" else key]
             valid = type(value) is str and value in options.split()
         else:
