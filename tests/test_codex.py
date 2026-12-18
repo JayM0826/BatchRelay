@@ -72,6 +72,46 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(self.invoke(self.events, expected=self.tid), (self.tid, "完成"))
         self.assertEqual(self.ids, [self.tid] * 2)
 
+    def test_turn_scratch_is_private_and_removed_even_on_failure(self):
+        observed = []
+
+        def inspect(args, cwd, env, *_):
+            paths = {Path(env[key]) for key in ("TMP", "TEMP", "TMPDIR")}
+            self.assertEqual(len(paths), 1)
+            scratch = paths.pop()
+            self.assertTrue(scratch.is_dir())
+            self.assertFalse(scratch.is_relative_to(cwd.resolve()))
+            self.assertNotIn(scratch, observed)
+            observed.append(scratch)
+            value = json.dumps(str(scratch), ensure_ascii=False)
+            self.assertIn(f"sandbox_workspace_write.writable_roots=[{value}]", args)
+            self.assertIn("sandbox_workspace_write.network_access=false", args)
+            self.assertIn("sandbox_workspace_write.exclude_slash_tmp=true", args)
+            self.assertIn("sandbox_workspace_write.exclude_tmpdir_env_var=true", args)
+            for key in ("TMP", "TEMP", "TMPDIR"):
+                self.assertIn(f"shell_environment_policy.set.{key}={value}", args)
+            (scratch / "result").write_text("private")
+            if len(observed) == 2:
+                raise RuntimeError("interrupted")
+            return self.tid, "ok"
+
+        with patch.object(self.client, "_execute", side_effect=inspect):
+            for_resume = (self.root, "try", True, self.tid, self.ids.append, lambda: None, 30)
+            self.assertEqual(self.client.run(*for_resume), (self.tid, "ok"))
+            self.assertFalse(observed[0].exists())
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.client.run(*for_resume)
+            self.assertFalse(observed[1].exists())
+        readonly = self.client._command(self.root, False, None)
+        self.assertFalse(any("writable_roots" in arg for arg in readonly))
+
+    def test_refuses_temp_root_inside_checkout(self):
+        with patch("tempfile.gettempdir", return_value=str(self.root)), \
+                patch("subprocess.Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "outside the checkout"):
+                self.client.run(self.root, "try", True, self.tid, self.ids.append, lambda: None, 30)
+            popen.assert_not_called()
+
     def test_wrong_thread_never_acknowledged(self):
         with self.assertRaises(RuntimeError):
             _Turn(str(uuid4()), self.ids.append).event(json.dumps(self.started).encode())
