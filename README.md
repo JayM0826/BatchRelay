@@ -1,46 +1,92 @@
-# BatchRelay
+# ![BatchRelay · Split a plan across up to 8 workers, review the result and merge](docs/relay.svg)
 
-[中文](README.zh-CN.md) · [Decision and limits / 设计决策与边界](docs/ADR-001.md) · [Examples / 示例](examples/)
+[简体中文](README.zh-CN.md) · [Operator guide](docs/GUIDE.md) · [Example plans](examples/) · [Design and benchmarks](docs/ADR-002.md)
 
-BatchRelay runs a finite development plan on a trusted machine. Up to eight Codex agents implement modules in separate clones. One coordinator integrates their work in dependency order, tests the result, requests an independent read-only review and verifies CI and the merged revision before the next batch.
+**Run up to eight Codex agents in parallel and bring their work together in one reviewed pull request per batch.**
 
-## Parallel modules
+BatchRelay is a Windows command-line tool for maintainers of trusted GitHub repositories. You define what each module owns, which changes depend on one another and which tests must pass. One coordinator handles Git, testing, independent AI review, GitHub checks, merge and handover.
 
-The [parallel example](examples/parallel.json) gives title normalization and label formatting to separate workers. A third worker composes their functions after both have passed. Dependencies, host capacity and the remaining budget determine actual concurrency. Plans without modules retain the original single-writer path.
+Use it when you can split a change across files and test the parts independently. Declare prerequisites in `depends_on` and exclusive interfaces in `interfaces` under `tasks[].modules`. For a tightly coupled change, use the [single-writer plan](examples/python.json).
 
-- Set `pool.max_agents` to 1–8. Module plans default to 4. The example sets 8. Define each module's goal, scope, dependencies and tests under `tasks[].modules`.
-- Sessions read versioned project and batch context plus summaries from completed prerequisites. The context store lives outside worker sessions. The reviewer inspects the code and observed test results independently.
-- Set `pool.max_revisions` to 1 to allow one automatic repair. The default is 0. The same reviewer must approve the new, retested revision before the coordinator pushes.
-- See [scheduling, isolation and benchmarks](docs/ADR-002.md). Use `plan` for an offline dependency and budget preview without starting agents.
+## Preview your first batch offline
 
-## Before a run
+From the BatchRelay source directory, open PowerShell with Python 3.11 or later. The preview needs only the standard library. It runs locally without GitHub credentials, a Codex login or model calls.
 
-Use a dedicated operator account or isolated VM for trusted projects. This release targets Windows with Python 3.11+, native Codex CLI with a working Windows sandbox and local login, Git with noninteractive GitHub credentials, and system curl. No Python packages are required. Keep the coordinator, credentials, local plans and journals outside any candidate checkout. Review [ADR-001](docs/ADR-001.md) before enabling writes.
-
-The GitHub.com repository must have Issues, Actions and merge commits enabled. Configure a repository-scoped credential with contents, issues and pull requests read/write and Actions read. The account must be permitted to merge through normal rules. Independent AI review is recorded as a report. Branch rules that require a distinct GitHub approval still apply. Use a single coordinator per repository.
-
-1. Copy a reviewed JSON plan into an external directory. Pin the exact repository, branch, 40-character initial SHA, first batch, tasks, allowed paths, tests, workflow filenames and deadlines. Directory scopes end in a slash. Keep goals suitable for issue titles and bodies.
-2. Run from the trusted BatchRelay installation. The following example authorizes only through batch 2 of a two-task plan starting at 1.
+Keep plans outside **all** Git checkouts. These commands copy the [parallel example](examples/parallel.json) to a unique file in your temporary directory. Use another directory if `$env:TEMP` is inside a checkout.
 
 ```powershell
-python -B -m batchrelay plan C:\RelayPlans\project.json
-python -B -m batchrelay doctor C:\RelayPlans\project.json
-python -B -m batchrelay run C:\RelayPlans\project.json --through 2
-python -B -m batchrelay status C:\RelayPlans\project.json
+$preview = Join-Path $env:TEMP "batchrelay-$([guid]::NewGuid()).json"
+Copy-Item -LiteralPath .\examples\parallel.json -Destination $preview
+python -B -m batchrelay plan $preview
 ```
 
-The doctor checks login, pinned main, open work, required CI, clone and sandbox startup without issuing an assignment. It cannot prove write access or future CI availability. A run executes in the foreground and exits at its bound. Do not close the process or put the machine to sleep during delivery. No scheduled task or permanent daemon is installed.
+Look for `"launched": false`, `"waves": [["titles", "labels"], ["display"]]` and `"min_turns": 5`.
 
-## Recovery after a confirmed block
+```text
+titles  ─┐
+         ├─▶ display ─▶ integrated tests ─▶ read-only review ─▶ PR and CI
+labels  ─┘
+```
 
-Each writable turn gets a private temporary directory outside Git. In a single-writer batch, if the integrator explicitly returns `blocked` before committing, resolve the environment issue first. A single `recover` may then revisit the draft with the same issue, session, plan, revision and original deadline. It checks the draft against a fresh clone and runs the full tests and independent review before publication. It cannot revive a failed review, unknown launch, altered scope or a second blocked attempt.
+`titles` normalizes whitespace while `labels` formats a label. After both pass their checks and are integrated, `display` combines them. With an eight-worker limit, this graph still has only two independent tasks at its widest point. A live run needs at least five Codex calls for acknowledgement, three modules and review.
 
-## Operations
+## How a batch reaches GitHub
 
-- `stop PLAN` sets a durable stop flag. A running child is interrupted at its next checkpoint. An already submitted GitHub call can finish. `clear-stop PLAN` only clears the flag when idle.
-- `status PLAN` shows safe identifiers and phases. Private records, session IDs, reports and clones remain in `%LOCALAPPDATA%\BatchRelay\runs\<owner>\<repo>\<batch>`. Protect this directory like source code. Never commit it.
-- `recover PLAN --through N` revalidates a matching plan after interruption during preflight, PR checks, confirmed merge or evidence publication. It reconciles an uncertain merge with GitHub and never resends the merge request blindly. Keep the source branch until handover completes. A changed plan, exhausted deadline, missing evidence, uncertain worker launch, unresolved rejection or unsafe change stops processing. Inspect the journal and reconcile outside the tool. Never erase claims to trigger retries.
-- Passing CI alone cannot authorize new tasks. A subsequent batch requires its own entry within the original bound and starts at the verified merged SHA. A separate plan can start at a new batch number with a newly pinned baseline. A repeated completed assignment is a no-op.
-- `python -B -m unittest discover -s tests` runs the offline suite. No Codex or GitHub account is required for these tests.
+1. **Pin the assignment.** A fresh session acknowledges the exact starting revision and task. A plan can authorize 1–8 sequential batches, each with up to 32 modules.
+2. **Develop in separate clones.** Each module gets a fresh session, its own local Git clone and a list of allowed paths. Shared paths or named interfaces put writers in separate waves. A failed module stops its peers at their next checkpoint.
+3. **Share context across sessions.** Workers receive versioned project and batch instructions plus compact findings from completed prerequisites. SHA-256 references identify each version outside the checkouts. Workers can reuse the same context without copying chat histories or session IDs. Context cannot grant write access.
+4. **Review the combined change.** The coordinator checks Git changes against the plan and reruns the full suite, including module tests. An independent read-only reviewer inspects the actual diff and test evidence for that commit. Optional repairs use a fresh writer, repeat the tests and require the original reviewer to approve the new revision.
+5. **Verify the merge.** The coordinator pushes the approved candidate, opens one PR, checks Actions and verifies the proposed merge. After merging, it verifies the parents, file tree and base-branch CI before handing the merged SHA to the next authorized batch. Intermediate and rejected commits stay local.
 
-PAOS uses a separate adapter with signed-off local simulation boundaries, bilingual checkpoint validation, a pinned brief generator, six baseline checks and path-based QEMU and Micro CI. The operator must review any change to the pinned generator. The generic adapter reads no repository-supplied launch policy.
+| Plan setting | Default | What it controls |
+| --- | ---: | --- |
+| `pool.max_agents` | 4 | 1–8 concurrent module workers. Dependencies, weights, CPU and available RAM can lower actual concurrency. |
+| `pool.max_turns` | 64 | 1–256 Codex calls per batch, including acknowledgement, reviews and repairs. |
+| `pool.max_revisions` | 0 | 0–3 automatic repairs after a valid rejection. The example allows one. |
+
+Host checks guide scheduling. They do not enforce memory quotas or estimate account charges. See [scheduling and resource limits](docs/ADR-002.md).
+
+## What eight workers achieved
+
+In the [PR #12 trial](https://github.com/JayM0826/BatchRelay/pull/12), real Codex sessions implemented the same eight independent Python modules in a temporary Git repository. All three final runs passed integrated tests and review.
+
+| Run | Peak workers | Development window | Total local time |
+| --- | ---: | ---: | ---: |
+| Serial | 1 | 251.4 s | 313.4 s |
+| Parallel | 8 | 41.5 s | 106.1 s |
+| Parallel repeat | 8 | 52.0 s | 100.0 s |
+
+The measured speedup was **2.95–3.13×** including local integration, testing and review. Remote services were simulated, excluding GitHub CI and publication. The serial run overlapped other regression tests. Earlier trials hit Git checks. The final fixture pinned LF line endings. This small sample cannot predict speedups for other repositories.
+
+## Run on a trusted repository
+
+Start with a controlled private repository. Read the [operator guide](docs/GUIDE.md) and [trust boundaries](docs/ADR-001.md) before enabling writes.
+
+- **Host.** Use one coordinator per repository on a dedicated Windows account or isolated VM. Install Python 3.11+, Git, system curl and the native Codex CLI with local login and a working Windows sandbox. Keep the coordinator, credentials and journal outside candidate checkouts. A sandbox can still read host files. Review dependencies and workflows and keep privileged secrets away from candidate code.
+- **GitHub.com.** Enable Issues, Actions and merge commits. Configure noninteractive Git authentication scoped to this repo with Contents, Issues and Pull requests read/write and Actions read. The account must be allowed to merge. An AI review report does not satisfy a separate GitHub approval rule.
+- **Plan.** Replace the example placeholders in a durable external JSON file. Pin the repository, branch, full 40-character starting SHA, batch numbers, goals, paths, test arguments, workflow filenames and deadlines. End directory scopes with `/`. Goals appear in GitHub issues. Keep secrets out of plans and reports.
+
+For a reviewed plan starting at batch 1, check the schedule and run a live preflight.
+
+```powershell
+$plan = 'C:\RelayPlans\project.json'
+python -B -m batchrelay plan $plan
+python -B -m batchrelay doctor $plan
+```
+
+`doctor` contacts GitHub, checks login, the pinned branch, open work and CI, then probes cloning and the sandbox. It assigns no work and cannot confirm write access or future CI.
+
+**The next command authorizes delivery through batch 1.** It consumes Codex quota and can create an issue, push a branch, open a PR and merge it. Keep the foreground process and machine awake. No daemon or scheduled task is installed.
+
+```powershell
+python -B -m batchrelay run $plan --through 1
+```
+
+## Monitor and recover
+
+- `python -B -m batchrelay status $plan` shows phases, revisions and recorded peak concurrency. Protect the local journal, session IDs, reports and clones in `%LOCALAPPDATA%\BatchRelay\runs\<owner>\<repo>\<batch>` like source code. Never commit them.
+- `stop PLAN` persists a stop request. Children stop at checkpoints. In-flight GitHub operations can finish. `clear-stop PLAN` clears the flag only when idle.
+- `recover PLAN --through N` can recheck an unchanged plan during preflight, PR checks, merge reconciliation or handover. Keep the source branch until handover finishes. An uncertain merge is checked with GitHub before proceeding. A single writer that explicitly reported `blocked` before committing may revisit its draft once in the original session and deadline.
+- An interrupted module wave, unknown worker launch, expired deadline, changed plan, unsafe edit or unresolved rejection calls for investigation. Preserve the journal. Completed batches are skipped on rerun. A new plan needs a new batch number and pinned baseline.
+
+Run `python -B -m unittest discover -s tests` for the offline suite. The optional PAOS adapter adds local simulation limits, a pinned brief generator, bilingual checkpoints, six baseline checks and path-based QEMU and Micro workflows. Review generator changes before use.
