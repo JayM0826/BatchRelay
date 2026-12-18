@@ -1,0 +1,310 @@
+"""Measure the real coordinator through local review. No publication or GitHub calls.
+
+Run from the source root with python -B -m benchmarks.trial --agents 1,2 --modules 2.
+Scripted workers and reviewer are the default. Both modes use a local bare origin
+and simulate remote CI. --live uses the installed Codex CLI and its test sandbox,
+consumes real turns and requires an existing login.
+"""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+
+from batchrelay.checks import env, run_test
+from batchrelay.codex import Codex
+from batchrelay.config import parse, require
+from batchrelay.engine import Engine
+from batchrelay.resources import policy as pool_policy
+from batchrelay.state import Journal
+
+
+TEST = ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]
+CONTEXT = "Use pure Python 3.11. Only int inputs are in scope. No dependencies."
+
+
+def seed(root, count):
+    """Use the same pinned fixture and immutable oracle for every pool size."""
+    src, origin = root / "seed", root / "origin.git"
+    (src / "tests").mkdir(parents=True)
+    # Keep the oracle and worker outputs comparable on Windows and POSIX.
+    (src / ".gitattributes").write_bytes(b"*.py text eol=lf\n")
+    modules = []
+    for i in range(1, count + 1):
+        name = f"m{i}"
+        goal = (f"Create {name}.py with clamp(value: int) -> int, saturating integers to "
+                f"the inclusive range [-{i}, {i}]. Verify only your module with "
+                f"{' '.join(TEST)} -p test_{name}.py. Other modules are independent.")
+        modules.append({"id": name, "goal": goal, "allowed": [name + ".py"]})
+        (src / "tests" / f"test_{name}.py").write_text(
+            f"""import unittest
+from {name} import clamp
+
+
+class TestClamp(unittest.TestCase):
+    def test_integer_domain(self):
+        for value in [-(2**64), *range(-20, 21), 2**64]:
+            with self.subTest(value=value):
+                result = clamp(value)
+                self.assertIs(type(result), int)
+                expected = -{i} if value < -{i} else {i} if value > {i} else value
+                self.assertEqual(result, expected)
+""", encoding="utf-8", newline="\n")
+
+    def git(*args):
+        cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
+               "-c", "user.name=BatchRelay", "-c", "user.email=batchrelay@localhost.invalid"]
+        safe = env() | {"GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z",
+                        "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}
+        return subprocess.run([*cmd, *args], cwd=src, check=True, timeout=60, env=safe,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init")
+    git("symbolic-ref", "HEAD", "refs/heads/main")
+    git("add", "--", "tests", ".gitattributes")
+    git("commit", "--no-gpg-sign", "-m", "Integer clamp acceptance suite")
+    git("clone", "--bare", "--no-hardlinks", ".", str(origin))
+    return origin, git("rev-parse", "HEAD"), modules
+
+
+def policy(root, base, modules, limit, host_limits):
+    task = {"goal": "Implement the specified integer clamp modules.", "context": CONTEXT,
+            "allowed": [m["allowed"][0] for m in modules], "modules": modules}
+    pool = {"max_agents": limit, "max_turns": 64, "max_revisions": 0, **host_limits}
+    plan = {"repo": "benchmark/fixture", "branch": "main", "revision": base,
+            "first": 1, "tasks": [task], "pool": pool, "tests": [TEST],
+            "workflows": ["local.yml"], "minutes": 60, "turn_minutes": 6}
+    path = root / "plan.json"
+    path.write_text(json.dumps(plan), encoding="utf-8")
+    return parse(path)
+
+
+class LocalAPI:
+    def __init__(self, base):
+        self.base = base
+
+    def main(self):
+        return self.base
+
+    def blockers(self, *args):
+        return []
+
+    def ci(self, *args):
+        return True
+
+    def issue(self, title, body):
+        return 1
+
+
+class LocalEngine(Engine):
+    def finish_candidate(self, j, repo, job):
+        data = j.data
+        task = self.p["tasks"][0]
+        require(sorted(data["paths"]) == sorted(task["allowed"]), "Missing or extra outputs")
+        require(data["passed"] == 1 and data["review"]["verdict"] == "approve"
+                and data["review"]["head"] == data["head"], "Unverified local result")
+        j.mark("complete", merged=data["head"])
+
+
+def fixture_test(exe, cwd, argv, check, timeout):
+    # Only generated fixture code runs here. Live candidates always use run_test.
+    require(argv == TEST, "Unexpected fixture command")
+    check()
+    subprocess.run([sys.executable, *argv[1:]], cwd=cwd, env=env(), capture_output=True,
+                   check=True, timeout=timeout)
+    check()
+
+
+class MeasuredAgent:
+    def __init__(self, delegate, delay):
+        self.delegate, self.delay = delegate, delay
+        self.workers, self.sessions, self.lock = [], set(), threading.Lock()
+        self.readonly, self.shared = set(), set()
+
+    def run(self, cwd, prompt, writable, thread_id, on_thread, checkpoint, timeout):
+        start = time.perf_counter()
+        if writable:
+            match = re.search(r"^Module ID: (m[1-8])$", prompt, re.MULTILINE)
+            name = match[1] if match else cwd.name
+            require(re.fullmatch("m[1-8]", name), "Unexpected module")
+        try:
+            if self.delegate:
+                tid, answer = self.delegate.run(cwd, prompt, writable, thread_id, on_thread,
+                                                checkpoint, timeout)
+            else:
+                tid = thread_id or str(uuid.uuid4())
+                on_thread(tid)
+                checkpoint()
+                if writable:
+                    time.sleep(self.delay)
+                    checkpoint()
+                    i = int(name[1:])
+                    (cwd / f"{name}.py").write_text(
+                        f"def clamp(value: int) -> int:\n    return max(-{i}, min({i}, value))\n",
+                        encoding="utf-8", newline="\n")
+                    answer = json.dumps({"status": "ready", "summary": f"Implemented {name}",
+                                         "evidence": "Coordinator tests pending",
+                                         "risks": "Scripted fixture"})
+                elif ticket := re.search(r"^ACK [^\n]+", prompt, re.MULTILINE):
+                    answer = ticket[0]
+                else:
+                    head = re.search(r'"head":"([0-9a-f]{40})"', prompt)[1]
+                    answer = json.dumps({"verdict": "approve", "head": head,
+                                         "reason": "Scripted review response"})
+            with self.lock:
+                self.sessions.add(tid)
+                if not writable:
+                    self.readonly.add(cwd)
+                elif CONTEXT in prompt:
+                    self.shared.add(name)
+            return tid, answer
+        finally:
+            if writable:
+                with self.lock:
+                    self.workers.append((start, time.perf_counter(), cwd, name))
+
+    def metrics(self):
+        events = sorted((t, delta) for begin, end, _, _ in self.workers
+                        for t, delta in ((begin, 1), (end, -1)))
+        peak = active = 0
+        previous = overlap = 0.0
+        for t, delta in events:
+            if active >= 2:
+                overlap += t - previous
+            active += delta
+            peak = max(active, peak)
+            previous = t
+        roots = {w[2] for w in self.workers}
+        return {"peak_workers": peak, "overlap_s": round(overlap, 4),
+                "worker_window_s": round(events[-1][0] - events[0][0], 4) if events else 0,
+                "workspaces": len(roots),
+                "separate_from_integrator": roots.isdisjoint(self.readonly),
+                "shared_context_workers": len(self.shared),
+                "worker_s": {name: round(b - a, 4) for a, b, _, name in sorted(self.workers)},
+                "sessions": len(self.sessions)}
+
+
+def trial(root, fixture, limit, args, exe):
+    origin, base, modules = fixture
+    root.mkdir()
+    plan = policy(root, base, modules, limit, args.host_limits)
+    agent = MeasuredAgent(Codex(exe) if args.live else None, args.delay)
+    engine = LocalEngine(plan, root, LocalAPI(base), agent, exe,
+                         test=run_test if args.live else fixture_test)
+    engine.url = str(origin)
+    error = site = None
+    start = time.perf_counter()
+    try:
+        engine.run(1)
+    except Exception as exc:
+        # Never persist raw prompts, model messages, Git output or local paths.
+        error = type(exc).__name__
+        frames = traceback.extract_tb(exc.__traceback__)
+        # Only coordinator source locations. Keep paths and exception messages private.
+        owned = [f for f in frames if Path(f.filename).parent.name == "batchrelay"
+                 and f.name not in ("require", "_require")]
+        if owned:
+            last = owned[-1]
+            site = f"{Path(last.filename).name}:{last.name}:{last.lineno}"
+            if last.name == "_run" and re.fullmatch(r"Git [a-z-]+ failed \(exit \d+\)", str(exc)):
+                site += " " + str(exc)
+    elapsed = time.perf_counter() - start
+    data = Journal(root, 1).data
+    phases = Counter()
+    history = data.get("history", [])
+    for (phase, begin), (_, end) in zip(history, history[1:]):
+        phases[phase] += end - begin
+    metrics = agent.metrics()
+    success = (not error and data.get("phase") == "complete" and
+               metrics["peak_workers"] <= limit and metrics["sessions"] == len(modules) + 2 and
+               metrics["separate_from_integrator"] and
+               metrics["shared_context_workers"] == len(modules) and
+               metrics["workspaces"] == len(modules) == len(agent.workers) and
+               set(metrics["worker_s"]) == {m["id"] for m in modules})
+    return {"agents": limit, "elapsed_s": round(elapsed, 4), **metrics,
+            "changed_files": len(data.get("paths", [])), "test_groups": data.get("passed", 0),
+            "phase_s": {k: round(v, 4) for k, v in phases.items()},
+            "final_phase": data.get("phase"), "ok": success, "error": error,
+            "failure_site": site}
+
+
+def summary(runs, limits):
+    result = {}
+    for n in limits:
+        group = [r for r in runs if r["agents"] == n]
+        times = [r["elapsed_s"] for r in group if r["ok"]]
+        result[n] = {"completed": len(times), "attempted": len(group),
+                     "median_s": statistics.median(times) if times else None}
+    baseline = result.get(1, {}).get("median_s")
+    for row in result.values():
+        row["speedup_vs_1"] = round(baseline / row["median_s"], 3) if (
+            baseline and row["median_s"]) else None
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--agents", default="1,2")
+    parser.add_argument("--modules", type=int, choices=range(1, 9))
+    parser.add_argument("--repeat", type=int, choices=range(1, 11), default=1)
+    parser.add_argument("--delay", type=float, default=3, help="Scripted seconds per worker")
+    parser.add_argument("--live", action="store_true", help="Consume real Codex turns")
+    parser.add_argument("--cpu-limit-percent", type=int, help="Live CPU admission threshold")
+    parser.add_argument("--memory-per-weight-mib", type=int, help="Live MiB per worker")
+    parser.add_argument("--reserve-memory-mib", type=int, help="Live reserve in MiB")
+    parser.add_argument("--output", type=Path, help="New JSON report path")
+    args = parser.parse_args()
+    if not re.fullmatch("[1-8](,[1-8])*", args.agents) or not 0 <= args.delay <= 60:
+        parser.error("Expected comma-separated pool sizes 1..8 and a delay in [0,60]")
+    limits = [int(s) for s in args.agents.split(",")]
+    count = args.modules or max(2, max(limits))
+    if len(limits) != len(set(limits)) or max(limits) > count:
+        parser.error("Pool sizes must be distinct and no greater than the module count")
+    if args.output and args.output.exists():
+        parser.error("Choose a new output path")
+    fields = ("cpu_limit_percent", "memory_per_weight_mib", "reserve_memory_mib")
+    overrides = {k: vars(args)[k] for k in fields if vars(args)[k] is not None}
+    if not args.live:
+        if overrides:
+            parser.error("Host admission settings apply only to --live")
+        overrides = {"cpu_limit_percent": 0, "memory_per_weight_mib": 0}
+    try:
+        applied = pool_policy(overrides)
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    args.host_limits = {k: applied[k] for k in fields}
+    exe = shutil.which("codex") if args.live else None
+    if args.live and not exe:
+        parser.error("Native Codex CLI required for --live")
+    runs = []
+    with tempfile.TemporaryDirectory(prefix="relay-trial-") as folder:
+        root = Path(folder).resolve()
+        fixture = seed(root, count)
+        for i in range(args.repeat):
+            order = limits if i % 2 == 0 else reversed(limits)
+            for n in order:
+                print(f"Trial {i + 1}, pool={n}, modules={count}", flush=True)
+                runs.append(trial(root / f"{i}-{n}", fixture, n, args, exe))
+    report = {"mode": "live" if args.live else "scripted", "base": fixture[1],
+              "modules": count, "worker_delay_s": None if args.live else args.delay,
+              "host_limits": args.host_limits,
+              "runs": runs, "summary": summary(runs, limits)}
+    output = json.dumps(report, indent=2)
+    print(output)
+    if args.output:
+        with args.output.open("x", encoding="utf-8") as stream:
+            stream.write(output + "\n")
+    return 0 if all(r["ok"] for r in runs) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

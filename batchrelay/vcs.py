@@ -35,7 +35,7 @@ def _plain(path: Path):
              "Symlink or reparse point in Git checkout")
 
 
-def _safe_path(root: Path, name: str):
+def _safe_path(root: Path | None, name: str):
     protected = (".git", ".codex", ".env", ".ssh", ".gnupg", ".aws", ".netrc",
                  ".npmrc", ".pypirc", "git~", ".secrets")
     for component in name.split("/"):
@@ -43,8 +43,9 @@ def _safe_path(root: Path, name: str):
         _require(key and not key.startswith(protected) and not key.endswith((" ", "."))
                  and not re.search(r"[:/\\\x00-\x1f]", key)
                  and not key.endswith((".pem", ".p12", ".key")), "Protected path in batch")
-        root /= component
-        _plain(root)
+        if root is not None:
+            root /= component
+            _plain(root)
 
 
 class Repo:
@@ -193,6 +194,53 @@ class Repo:
         self._head = _sha(self._run("rev-parse", "HEAD"))
         _require(set(self._changes(self._head)) <= set(exclude), "Uncommitted files after commit")
         return self._head
+
+    def _local_feature(self, head: str) -> None:
+        _require(self._config and self.branch.casefold() != self.base.casefold(),
+                 "Expected a local feature branch")
+        self.assert_clean(head)
+        _require(not self._run("for-each-ref", "--format=%(refname)",
+                               "refs/remotes/origin/" + self.branch),
+                 "Cannot rewrite a published feature branch")
+
+    def _move_feature(self, head: str, target: str) -> None:
+        self._run("update-ref", "--no-deref", _ref(self.branch), target, head)
+        self._head = target
+        self.assert_clean(target)
+
+    def squash(self, base: str, head: str, subject: str) -> str:
+        """Keep draft commits local. Publishable history has only the pinned parent."""
+        self._local_feature(head)
+        _require(self._run("rev-parse", _ref(self.base)) == _sha(base),
+                 "Aggregate base changed")
+        self._run("merge-base", "--is-ancestor", base, head)
+        tree = _sha(self._run("rev-parse", head + "^{tree}"))
+        _require(tree != self._run("rev-parse", base + "^{tree}"), "Empty aggregate")
+        aggregate = _sha(self._run("commit-tree", tree, "-p", base, "-m", subject))
+        _require(self._run("show", "-s", "--format=%P %T", aggregate) == f"{base} {tree}",
+                 "Unexpected aggregate parent or tree")
+        self._move_feature(head, aggregate)
+        return aggregate
+
+    def rewind_checkpoint(self, head: str, implementation: str,
+                          checkpoints: tuple[str, ...]) -> None:
+        """Remove exactly one unpublished handover before revising its implementation."""
+        self._local_feature(head)
+        _require(self._run("show", "-s", "--format=%P", head) == _sha(implementation),
+                 "Unexpected checkpoint parent")
+        raw = self._run("diff", "--raw", "--no-renames", "-z",
+                        implementation, head, "--").split("\0")[:-1]
+        _require(checkpoints and len(raw) == 2 * len(checkpoints)
+                 and set(raw[1::2]) == set(checkpoints), "Unexpected checkpoint paths")
+        for row, name in zip(raw[::2], raw[1::2]):
+            _safe_path(self.path, name)
+            old, new, _, _, status = row[1:].split()
+            _require(status == "M" and old == new and new in ("100644", "100755"),
+                     "Expected regular checkpoint edits")
+        # A two-tree checkout refuses clobbering local edits. Move only the
+        # verified feature ref and only if its original tip is still current.
+        self._run("read-tree", "-m", "-u", head, implementation)
+        self._move_feature(head, implementation)
 
     def paths(self, base: str, head: str) -> list[str]:
         return self._run("diff", "--name-only", "--no-renames", "-z",

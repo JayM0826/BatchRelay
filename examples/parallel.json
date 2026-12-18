@@ -1,0 +1,54 @@
+{
+  "repo": "example-owner/example-python-project",
+  "branch": "main",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "first": 1,
+  "adapter": "generic",
+  "context": "Python 3.11, standard library. Preserve Unicode. Public functions take and return str.",
+  "pool": {
+    "max_agents": 8,
+    "max_turns": 12,
+    "max_revisions": 1,
+    "cpu_limit_percent": 90,
+    "memory_per_weight_mib": 256,
+    "reserve_memory_mib": 512
+  },
+  "tasks": [
+    {
+      "goal": "Normalize and label display titles. Add focused tests and an end-to-end example.",
+      "context": "Define empty output for whitespace-only text. No filesystem access.",
+      "allowed": ["titles.py", "labels.py", "display.py", "tests/test_titles.py", "tests/test_labels.py", "tests/test_display.py"],
+      "modules": [
+        {
+          "id": "titles",
+          "goal": "Implement titles.normalize(text) to trim and collapse whitespace. Test tabs, Unicode and blanks.",
+          "allowed": ["titles.py", "tests/test_titles.py"],
+          "interfaces": ["titles.normalize"],
+          "tests": [
+            ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_titles.py"]
+          ]
+        },
+        {
+          "id": "labels",
+          "goal": "Implement labels.label(text) to wrap nonblank text in brackets. Test punctuation and empty input.",
+          "allowed": ["labels.py", "tests/test_labels.py"],
+          "interfaces": ["labels.label"],
+          "weight": 1,
+          "tests": [
+            ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_labels.py"]
+          ]
+        },
+        {
+          "id": "display",
+          "goal": "Compose normalize and label in display.render(text). Include end-to-end tests for whitespace, Unicode and empty text.",
+          "allowed": ["display.py", "tests/test_display.py"],
+          "depends_on": ["titles", "labels"]
+        }
+      ]
+    }
+  ],
+  "tests": [
+    ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]
+  ],
+  "workflows": ["ci.yml"]
+}

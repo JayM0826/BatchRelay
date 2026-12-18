@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from batchrelay.config import parse
+from batchrelay.paos import CHECKPOINTS
 from batchrelay.state import Journal, lock
 
 
@@ -33,6 +34,21 @@ class Policy(unittest.TestCase):
         (self.root / ".git").mkdir()
         with self.assertRaises(RuntimeError):
             self.parse()
+
+    def test_each_paos_task_needs_explicit_checkpoint_permissions(self):
+        self.plan.update(repo="JayM0826/PAOS", adapter="paos", tests=[])
+        legacy = dict(goal="legacy", allowed=["src/", *CHECKPOINTS])
+        modular = legacy | {"modules": [dict(id="one", goal="edit", allowed=["src/"])]}
+        self.assertEqual(self.parse(tasks=[legacy, modular])["tasks"], [legacy, modular])
+        for index in (0, 1):
+            for name in CHECKPOINTS:
+                tasks = [legacy.copy(), modular.copy()]
+                # Parent scopes and case aliases cannot grant checkpoint permission.
+                tasks[index]["allowed"] = [p for p in legacy["allowed"] if p != name]
+                tasks[index]["allowed"].extend(["management/", name.lower()])
+                with self.subTest(index=index, missing=name), self.assertRaisesRegex(
+                        RuntimeError, "checkpoint"):
+                    self.parse(tasks=tasks)
 
     def test_summary_keeps_sessions_and_reports_private(self):
         journal = Journal(self.root, 1)
