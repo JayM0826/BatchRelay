@@ -8,7 +8,17 @@ BatchRelay 是面向可信 GitHub 项目维护者的 Windows 命令行工具。�
 
 如果一项改动可以拆成几个独立开发、分别测试的模块，就适合并行。在 `tasks[].modules` 中用 `depends_on` 声明前置模块，用 `interfaces` 声明独占接口。改动高度耦合时，可以直接使用[单写入者计划](examples/python.json)。
 
-**v0.3 第一阶段**新增本地报告。你可以看到多个开发会话实际重叠了多久、各阶段耗时，以及首轮测试和审核是否通过。离线 HTML 报告还可以对比近期批次。程序不会根据指标自动调整调度策略。
+**v0.4 增加五项交付控制。** 先用[八模块示例](examples/eight.json)和 [v0.4 指南](docs/V0.4.md)预览，再决定如何调整外部计划。
+
+- 用 `plan --explain` 查看依赖瓶颈。实现和测试模块可以共用固定的接口约定，也可为已就绪的工作设置派发优先级。
+- 模块集成后立即验收，提前执行指定检查，并行运行彼此独立的测试命令。完整候选版本仍须通过全套测试。
+- 查看有记录的 CI 排队与执行耗时。按需审查输入缓存示例，调度器不会自动改写项目工作流。
+- 限制前置模块摘要的长度，在[本地报告](docs/METRICS.md)中对照各模块的用量和结果。
+- 首次推送前，如果目标分支仅更新了事先授权的文档或媒体，可在严格条件下接入一次新基线。更新后的候选版本必须重新测试并通过独立审核。
+
+各项新策略均需显式启用。依赖分析和报告不会自动修改计划。详见[升级步骤](docs/V0.4.md#upgrade)和[受控对比方法](benchmarks/README.md)。
+
+在一次八模块真实 Codex 对照实验中，开发峰值从 4 提高到 8，本地验收耗时从 93.87 秒降至 71.11 秒。实验同时改变了任务依赖和测试策略。请结合[实测数据、方法和适用范围](docs/V0.4-EVALUATION.md)评估自己的项目。
 
 ## 离线预览第一批工作
 
@@ -19,10 +29,10 @@ BatchRelay 是面向可信 GitHub 项目维护者的 Windows 命令行工具。�
 ```powershell
 $preview = Join-Path $env:TEMP "batchrelay-$([guid]::NewGuid()).json"
 Copy-Item -LiteralPath .\examples\parallel.json -Destination $preview
-python -B -m batchrelay plan $preview
+python -B -m batchrelay plan $preview --explain
 ```
 
-成功后，输出中会出现 `"launched": false`、`"waves": [["titles", "labels"], ["display"]]` 和 `"min_turns": 5`。
+成功后，输出中会出现 `"launched": false`、`"waves": [["titles", "labels"], ["display"]]` 和 `"min_turns": 5`。在 `insights` 中查看分轮依据。
 
 ```text
 titles  ─┐

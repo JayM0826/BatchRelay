@@ -1,5 +1,5 @@
 """Local observations only. No metric is evidence for a delivery decision."""
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager, suppress
 import math
 import re
@@ -17,7 +17,7 @@ _PHASES = set("""
     claimed verified opening assigned acknowledging acknowledged revisiting developing
     module_wave integrating wave_integrated checkpoint_reported reported repair_reported
     candidate tested reviewing reviewed revising publishing pr_open merging merged
-    handover complete
+    reconciling handover complete
 """.split())
 
 
@@ -108,6 +108,77 @@ def _usage(events, turns):
     return result
 
 
+def _duration(spans):
+    if not spans:
+        return None
+    return round(math.fsum(s["end_s"] - s["start_s"] for s in spans), 6)
+
+
+def _modules(events, spans):
+    """Only worker measurements tied to a recorded module, never journal labels."""
+    activity, calls = defaultdict(list), defaultdict(list)
+    for span in spans:
+        if "module" in span:
+            activity[span["module"]].append(span)
+    for e in events:
+        if e.get("role") == "worker" and "module" in e and e["kind"] in ("turn_start", "usage"):
+            calls[e["module"]].append(e)
+    result = {}
+    for name, group in sorted(activity.items()):
+        workers = [s for s in group if s.get("role") == "worker"]
+        modules = [s for s in group if s["kind"] == "module"]
+        integrations = [s for s in group if s["kind"] == "integrate"]
+        tests = [s for s in group if s["kind"] == "test" and s.get("scope") == "module"]
+        result[name] = dict(
+            turns=len(workers), **_usage(calls[name], len(workers)),
+            completed=modules[-1]["ok"] if modules else None,
+            integrated=integrations[-1]["ok"] if integrations else None,
+            tests_passed=sum(t["ok"] for t in tests), tests_failed=sum(not t["ok"] for t in tests),
+            worker_s=_duration(workers), module_s=_duration(modules), test_s=_duration(tests),
+        )
+    return result
+
+
+def _ci(events):
+    """Polls replace earlier snapshots of one run attempt, even across restarts."""
+    latest = {(e["run_id"], e["attempt"]): e for e in events if e["kind"] == "ci"}
+
+    def totals(rows):
+        counts = Counter(row["result"] for row in rows)
+        result = dict(attempts=len(rows), success=counts["success"],
+                      failed=counts["failed"], pending=counts["pending"])
+        for name in ("queue", "execution"):
+            key = name + "_s"
+            values = [r[key] for r in rows if r.get(key) is not None]
+            result[name + "_samples"] = len(values)
+            result[key] = round(math.fsum(values), 6) if values else None
+        return result
+
+    rows = list(latest.values())
+    return totals(rows) | {"by_event": {
+        event: totals([r for r in rows if r["event"] == event])
+        for event in ("push", "pull_request")
+    }}
+
+
+def _delivery(events, spans, full):
+    # A legacy history has no observations of these features. In particular,
+    # missing CI and partial or interrupted telemetry cannot establish zero wait.
+    early = [s for s in spans if s.get("scope") == "early"]
+    stages = [s for s in spans if s.get("stage") == "reconcile"]
+    reconciled = [e["changed"] for e in events if e["kind"] == "reconcile"]
+    return dict(
+        module_metrics=_modules(events, spans) if full else None,
+        early_tests=(dict(passed=sum(s["ok"] for s in early),
+                          failed=sum(not s["ok"] for s in early),
+                          elapsed_s=_duration(early)) if full and early else None),
+        ci=_ci(events) if full and any(e["kind"] == "ci" for e in events) else None,
+        reconciliations=(dict(attempts=len(stages) if stages else None,
+                              count=len(reconciled), changed=sum(reconciled),
+                              elapsed_s=_duration(stages)) if full and (stages or reconciled) else None),
+    )
+
+
 def _folder(j):
     return j.root / "metrics" / f"batch-{j.n:03d}"
 
@@ -168,6 +239,7 @@ def snapshot(j, *, recorded=True):
         usage=(_usage(events, turns) if full else _usage([], None) | {"reported_turns": None}),
         scheduling=schedule,
         stop_reason=stops[-1].get("reason") if full else None,
+        **_delivery(events, spans, full),
     )
     timeline.update(schema=1, batch=j.n, coverage=coverage, scheduling=schedule)
     return summary, timeline

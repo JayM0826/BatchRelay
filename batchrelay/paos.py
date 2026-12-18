@@ -140,7 +140,11 @@ def brief(cwd: Path, batch: int, sha: str, *, intake=True) -> dict:
     return data
 
 
-def checkpoint(cwd: Path, batch: int, branch: str, baseline: str) -> None:
+def reconciliation_anchor(batch: int, branch: str, base: str) -> str:
+    return f"Batch {batch} · `{branch}` · `{base[:8]}` → `IMPL_PREFIX`"
+
+
+def checkpoint(cwd: Path, batch: int, branch: str, baseline: str, *, intake_base=None) -> None:
     """After committing code, bind only the pending handover to that exact commit."""
     status = _verify_checkout(cwd, branch, baseline)
     changes = status.rstrip("\0").split("\0")
@@ -172,6 +176,17 @@ def checkpoint(cwd: Path, batch: int, branch: str, baseline: str) -> None:
             or set(items) != set(_TEXT.values()) or not all(map(_bilingual, items.values()))):
         raise RuntimeError("Expected a complete bilingual PAOS handover to the next batch")
     note.write_bytes(raw.replace(b"BASELINE_SHA", baseline.encode("ascii")))
+    if intake_base is not None:
+        from .reconcile import check_anchors
+        anchor = reconciliation_anchor(batch, branch, intake_base).encode()
+        replacement = anchor.replace(b"IMPL_PREFIX", baseline[:8].encode("ascii"))
+        for name in CHECKPOINTS:
+            path = _regular(cwd, name)
+            data = path.read_bytes()
+            if data.count(b"IMPL_PREFIX") != 1 or data.count(anchor) != 1:
+                raise RuntimeError("Missing unique reconciliation anchor")
+            path.write_bytes(data.replace(anchor, replacement))
+        check_anchors(cwd, batch, branch, intake_base, baseline)
 
 
 WORK_RULES = """Use AGENTS.md and management/README.md and BATCHES.md for contributor constraints.

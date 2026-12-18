@@ -8,7 +8,17 @@ BatchRelay is a Windows command-line tool for maintainers of trusted GitHub repo
 
 Use it when you can split a change across files and test the parts independently. Declare prerequisites in `depends_on` and exclusive interfaces in `interfaces` under `tasks[].modules`. For a tightly coupled change, use the [single-writer plan](examples/python.json).
 
-**v0.3 · Phase 1** adds local reports. See when workers actually overlapped, which stages took time, and whether the first test suite and review passed. Compare recent batches in an offline HTML report. Measurements never change your scheduling policy automatically.
+**v0.4 gives operators five ways to control delivery.** Use the [eight-module example](examples/eight.json) and [v0.4 guide](docs/V0.4.md) to preview each choice before changing an external plan.
+
+- Inspect dependency bottlenecks with `plan --explain`. Share frozen contracts across implementations and tests, and prioritize ready work.
+- Run acceptance checks after integration. Start selected checks early and run independent test commands together. The full candidate suite remains required.
+- Inspect CI queue and execution times when available. Review the optional input cache examples before changing any repository workflow.
+- Limit the size of predecessor summaries and compare per-module usage with outcomes in [local reports](docs/METRICS.md).
+- Handle one narrowly authorized update to documentation or media on the base branch before the first push. The changed candidate must pass tests and independent review again.
+
+New policies are opt-in. Neither the graph analysis nor the reports change your plan. See the [upgrade steps](docs/V0.4.md#upgrade) and [controlled comparisons](benchmarks/README.md).
+
+In one eight-module live Codex trial, peak concurrency rose from 4 to 8 and local acceptance time fell from 93.87 to 71.11 seconds. The task graph and test policy changed together. See the [measurements, methodology and limits](docs/V0.4-EVALUATION.md) before applying the results to your repository.
 
 ## Preview your first batch offline
 
@@ -19,10 +29,10 @@ Keep plans outside **all** Git checkouts. These commands copy the [parallel exam
 ```powershell
 $preview = Join-Path $env:TEMP "batchrelay-$([guid]::NewGuid()).json"
 Copy-Item -LiteralPath .\examples\parallel.json -Destination $preview
-python -B -m batchrelay plan $preview
+python -B -m batchrelay plan $preview --explain
 ```
 
-Look for `"launched": false`, `"waves": [["titles", "labels"], ["display"]]` and `"min_turns": 5`.
+Look for `"launched": false`, `"waves": [["titles", "labels"], ["display"]]` and `"min_turns": 5`. Check `insights` for an explanation of the schedule.
 
 ```text
 titles  ─┐

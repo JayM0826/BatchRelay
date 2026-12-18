@@ -82,7 +82,9 @@ _ROLES = {"worker": "Worker · 模块开发", "developer": "Developer · 开发"
 _STAGES = {"intake": "Intake · 接单", "publish": "Publish · 发布", "pr_wait": "PR checks · PR 检查",
            "merge": "Merge · 合并", "main_wait": "Main CI · 主线检查", "handover": "Handover · 交接",
            "repair": "Repair · 返修", "draft_retry": "Retry · 重试", "test_suite": "Suite · 测试集",
-           "review": "Review · 审核"}
+           "review": "Review · 审核", "reconcile": "Reconcile base · 基线调整"}
+_SCOPES = {"early": "Early test · 早期测试", "module": "Module test · 模块测试",
+           "candidate": "Candidate test · 候选测试"}
 _WAITS = {"pool": "Pool · 并发限制", "cpu": "CPU · 处理器", "memory": "Memory · 内存",
           "budget": "Budget · 调用配额", "probe": "Probe · 资源探测", "weight": "Weight · 权重",
           "dependencies": "Dependencies · 依赖", "available": "Available · 可用"}
@@ -94,7 +96,7 @@ _PHASES = {
     "repair_reported": "返修已报告", "candidate": "候选提交", "tested": "已测试",
     "reviewing": "审核", "reviewed": "已审核", "revising": "返修", "publishing": "发布",
     "pr_open": "等待 PR", "merging": "合并", "merged": "合并后核验", "handover": "交接",
-    "complete": "完成",
+    "reconciling": "基线调整", "complete": "完成",
 }
 
 
@@ -219,7 +221,10 @@ def _timeline(timeline, row):
                      "integrate": "Integrate · 集成"}[kind]
             kind = "module"
         elif kind == "test":
-            label = "Test · 测试 " + _fmt(s.get("group"))
+            scope = _label(_SCOPES, s.get("scope"))
+            label = (scope if scope != "—" else "Test · 测试") + " " + _fmt(s.get("group"))
+            if "attempt" in s:
+                label += " · ×" + _fmt(s["attempt"])
         else:
             continue
         if label == "—":
@@ -346,6 +351,71 @@ def _table(label, columns, records):
             '<tbody>' + "".join(body) + "</tbody></table></div>")
 
 
+def _observed(row, key):
+    return _mapping(row.get(key)) if row.get("coverage") == "full" else {}
+
+
+def _delivery(row):
+    modules = _observed(row, "module_metrics")
+    early = _observed(row, "early_tests")
+    base = _observed(row, "reconciliations")
+    ci = _observed(row, "ci")
+    result = ""
+    if modules:
+        def module_row(name, m):
+            return (_module(name), _pass(m.get("completed")), _pass(m.get("integrated")),
+                    _fmt(m.get("tests_passed")), _fmt(m.get("tests_failed")),
+                    _fmt(m.get("worker_s"), " s"), _fmt(m.get("module_s"), " s"),
+                    _fmt(m.get("prompt_bytes")), _fmt(m.get("input_tokens")),
+                    _fmt(m.get("cached_input_tokens")), _fmt(m.get("output_tokens")),
+                    _fmt(m.get("reasoning_output_tokens")),
+                    _fmt(m.get("reported_turns")) + "/" + _fmt(m.get("turns")))
+
+        result += ('<section><h2>Module work and usage · 模块产出与用量</h2>'
+                   '<p>Worker time is part of module time. Cached input and reasoning output '
+                   'are shown separately within token totals. · 开发调用耗时计入模块耗时。'
+                   '缓存输入和推理输出是对应总量中的分项。</p>')
+        result += _table("Modules · 模块", (
+            "Module<br>模块", "Completed<br>完成", "Integrated<br>已集成",
+            "Passed<br>测试通过", "Failed<br>测试失败", "Worker<br>开发耗时", "Module<br>模块耗时",
+            "Prompt bytes<br>提示字节", "Input<br>输入", "Cached<br>缓存输入", "Output<br>输出",
+            "Reasoning<br>推理输出", "Reported / turns<br>已上报 / 调用"),
+            (module_row(k, _mapping(v)) for k, v in modules.items())) + "</section>"
+    if early or base:
+        result += '<div class="pair">'
+        result += _facts("Early tests · 早期测试", (
+            ("Passed · 已通过", _fmt(early.get("passed"))),
+            ("Failed · 未通过", _fmt(early.get("failed"))),
+            ("Cumulative duration · 累计用时", _fmt(early.get("elapsed_s"), " s"))))
+        result += _facts("Base reconciliation · 基线调整", (
+            ("Completed / attempts · 成功 / 尝试",
+             _fmt(base.get("count")) + " / " + _fmt(base.get("attempts"))),
+            ("Changes · 累计改动数", _fmt(base.get("changed"))),
+            ("Cumulative duration · 累计用时", _fmt(base.get("elapsed_s"), " s"))))
+        result += "</div>"
+    if ci:
+        def ci_row(label, group):
+            def timing(field):
+                return (_fmt(group.get(field + "_s"), " s") + "<small>n="
+                        + _fmt(group.get(field + "_samples")) + "</small>")
+            return (label, _fmt(group.get("attempts")), _fmt(group.get("success")),
+                    _fmt(group.get("failed")), _fmt(group.get("pending")),
+                    timing("queue"), timing("execution"))
+
+        events = _mapping(ci.get("by_event"))
+        result += ('<section><h2>CI queue and execution · CI 排队与执行</h2>'
+                   '<p>Each run attempt counts once. Totals sum available durations across attempts '
+                   'that may overlap. · 每次运行尝试仅计一次。累计已知用时，多个尝试可能并行。</p>')
+        result += _table("CI", ("Event<br>事件", "Attempts<br>尝试", "Passed<br>成功",
+                                "Failed<br>失败", "Pending<br>未完成", "Queue<br>排队",
+                                "Execution<br>执行"), [
+            ci_row("Push · 推送", _mapping(events.get("push"))),
+            ci_row("PR · 拉取请求", _mapping(events.get("pull_request"))),
+            ci_row("Total · 合计", ci),
+        ]) + "</section>"
+    return result
+
+
 def _comparison(label, grouped):
     def summarize(name, rows):
         complete = sum(row.get("status") == "complete" for row in rows)
@@ -423,7 +493,7 @@ def render(summary: dict, timeline: dict, rows: list[dict]) -> str:
     if _number(c.get("peak_workers")) is None and _number(row.get("recorded_peak_workers")) is not None:
         output += (f'<p class="notice">Journal peak · 日志记录峰值 {_fmt(row["recorded_peak_workers"])}. '
                    'Event-based peak unavailable. · 无法从事件区间核验该峰值。</p>')
-    output += _timeline(timeline, row) + _diagnostics(row)
+    output += _timeline(timeline, row) + _diagnostics(row) + _delivery(row)
     # Rebuilding old reports may supply later batches from the same project.
     if _number(row.get("batch")) is not None:
         rows = [r for r in rows if _number(r.get("batch"), row["batch"]) is not None]
@@ -444,18 +514,24 @@ def render_history(rows: list[dict]) -> str:
             quality = _mapping(row.get("quality"))
             status = _label(_STATUS, row.get("status"))
             coverage = _label(_COVERAGE, row.get("coverage"))
+            ci = _observed(row, "ci")
             records.append((_batch(row), version, mode, f'{status}<small>{coverage}</small>',
                             _fmt(row.get("elapsed_s"), " s"), _fmt(_metrics(row).get("peak_workers")),
                             _fmt(_average(row)), _fmt(_metrics(row).get("overlap_s"), " s"),
                             _ratio(_metrics(row).get("utilization")),
                             _pass(quality.get("first_test_pass")), _pass(quality.get("first_review_pass")),
-                            _fmt(row.get("repairs"))))
+                            _fmt(row.get("repairs")),
+                            _fmt(_observed(row, "early_tests").get("failed")),
+                            _fmt(_observed(row, "reconciliations").get("count")),
+                            _fmt(ci.get("queue_s"), " s"), _fmt(ci.get("execution_s"), " s")))
         output += ('<section><h2>Version comparison · 版本对比</h2>'
                    + _comparison("BatchRelay / Codex", versions.items())
                    + '</section><section><h2>Batch history · 批次明细</h2>'
                    + _table("Batch history · 批次明细", ("Batch<br>批次", "Version<br>版本", "Mode<br>模式",
                             "Status<br>状态", "Time<br>耗时", "Peak<br>峰值", "Mean<br>平均",
                             "Overlap<br>重叠用时", "Utilization<br>利用率", "First test<br>首测", "First review<br>首审",
-                            "Repairs<br>返修"), records) + '</section>')
+                            "Repairs<br>返修", "Early failures<br>早测失败",
+                            "Reconciled<br>基线调整", "CI queue sum<br>已知排队用时",
+                            "CI execution sum<br>已知执行用时"), records) + '</section>')
     return _page("Project history · 项目历史", "BatchRelay · Engineering metrics · 研发指标",
                  f"<span>{len(rows)} batches · 共 {len(rows)} 批</span>", output)

@@ -1,10 +1,10 @@
-# BatchRelay v0.3 · Local engineering metrics / 本地研发指标
+# BatchRelay v0.3–v0.4 · Local engineering metrics / 本地研发指标
 
-[Operator guide / 操作指南](GUIDE.md) · [Scheduling / 调度规则](ADR-002.md) · [Security / 安全边界](ADR-001.md)
+[Operator guide / 操作指南](GUIDE.md) · [v0.4 policies / v0.4 策略](V0.4.md) · [Benchmarks / 基准测试](../benchmarks/README.md) · [Scheduling / 调度规则](ADR-002.md) · [Security / 安全边界](ADR-001.md)
 
-**Phase 1 measures delivery.** Use the timeline to see where a batch spent time and check quality alongside throughput. Reports do not tune worker limits, rewrite the plan, grant approval, start new work or publish results. The journal, verified revisions, review and CI still determine delivery.
+**Local reports measure delivery.** Use the timeline to see where a batch spent time and check quality alongside throughput. Reports do not tune worker limits, rewrite the plan, grant approval, start new work or publish results. The journal, verified revisions, review and CI still determine delivery.
 
-**第一阶段聚焦交付过程的测量。** 通过时间线定位耗时，结合质量指标评估吞吐量。报告不会自动调整并发、改写计划、授予批准、启动任务或对外发布结果。判断交付状态仍须核对运行日志、受测版本、审核和 CI。
+**本地报告记录交付过程。** 通过时间线定位耗时，结合质量指标评估吞吐量。报告不会自动调整并发、改写计划、授予批准、启动任务或对外发布结果。判断交付状态仍须核对运行日志、受测版本、审核和 CI。
 
 ## Read local results / 查询本地结果
 
@@ -23,9 +23,9 @@ python -B -m batchrelay history "$plan" --limit 10
 - `history PROFILE [--limit N] [--rebuild]` reads the local index. It returns the last N summaries in ascending batch order, up to 30 by default. A batch appears once per repository. Regenerating a report replaces that row.
 - `history PROFILE [--limit N] [--rebuild]` 从本地索引获取最近 N 份摘要，按批次号升序返回，默认最多 30 份。每个仓库内批次号唯一，重新生成报告时更新原记录。
 
-**Rebuild after an upgrade or a missing index.** When the coordinator is idle, run the following command. It writes derived local history using preserved journals and available v0.3 events. The limit selects the rows displayed. Rebuilding leaves the source journals and event logs intact and cannot recover observations that were never collected.
+**Rebuild after an upgrade or a missing index.** When the coordinator is idle, run the following command. It writes derived local history using preserved journals and available events from v0.3 onward. The limit selects the rows displayed. Rebuilding leaves the source journals and event logs intact and cannot recover observations that were never collected.
 
-**升级后或历史索引缺失时重建。** 在调度器空闲时执行下列命令。它读取保留的运行日志和已有的 v0.3 事件，在本地重建历史。数量上限用于选择显示的记录。重建会保留原始运行日志和事件文件，无法补回当时没有采集的观测值。
+**升级后或历史索引缺失时重建。** 在调度器空闲时执行下列命令。它读取保留的运行日志和已有的 v0.3 及后续版本事件，在本地重建历史。数量上限用于选择显示的记录。重建会保留原始运行日志和事件文件，无法补回当时没有采集的观测值。
 
 ```powershell
 python -B -m batchrelay history "$plan" --rebuild --limit 30
@@ -108,6 +108,23 @@ The first-pass fields `quality.first_test_pass` and `quality.first_review_pass` 
 
 `quality.first_test_pass` 和 `quality.first_review_pass` 分别对应首轮集成测试和第一次有效审核结论。若未进入某个阶段，其结果未知。每一轮调用都上报了某项令牌计数时，才提供该项的合计值。中断到恢复之间的等待计入交付耗时，不会凭空增加开发调用。
 
+## v0.4 observations / v0.4 观测项
+
+Use the JSON from `metrics PROFILE`. A module can pass its local checks and still fail joint acceptance, review or CI. Older events may lack the measurements below.
+
+在 `metrics PROFILE` 的 JSON 中查看下列字段。模块通过本地检查后仍可能在联合验收、审核或 CI 中失败。旧事件可能缺少这些观测项。
+
+| Field / 字段 | Interpretation / 含义 |
+| --- | --- |
+| `module_metrics[id]` | Inspect `completed` and `integrated` separately. Compare `turns`, `reported_turns`, `prompt_bytes` and available token totals with `worker_s`, `module_s` and `test_s`. Test counts include this module's own checks only. / 分开核对模块完成和集成结果。将调用次数、上报次数、提示字节数及已知令牌总数同开发调用、模块及测试耗时对照。测试次数只计本模块自身检查。 |
+| `early_tests` | `passed`, `failed` and the sum of observed durations in `elapsed_s` cover wave acceptance and selected early checks. These count toward `quality.tests_passed` and `quality.tests_failed`. `quality.first_test_pass` still reports the first full candidate suite. / 统计每轮验收与指定早测的通过次数、失败次数和累计耗时。它们计入总体通过与失败次数。首次通过指标仍以首轮完整候选测试为准。 |
+| `ci` | Latest observation per `run_id` and `attempt`, with `by_event` totals for `push` and `pull_request`. Read `attempts`, `success`, `failed` and `pending` alongside `queue_samples` and `execution_samples`. / 每个运行编号与尝试编号组合只保留最新观测，按推送和拉取请求分类。结合尝试、成功、失败、待完成次数与两种耗时的样本数解读。 |
+| `reconciliations` | `attempts` counts observed stages, `count` completed baseline updates, `changed` upstream paths and `elapsed_s` cumulative stage time. Subsequent testing and review have separate spans. / 分别记录已观测阶段次数、完成的基线更新次数、涉及上游路径数及阶段累计耗时。后续重测与复审另计。 |
+
+For the first attempt only, CI queue time runs from `created_at` to `run_started_at`. Reruns retain the original creation timestamp, so their queue time is unknown. Execution spans run start to the latest job completion when all required times are usable. `queue_s` and `execution_s` sum observed values across attempts. Overlapping workflows and parallel tests make summed durations unsuitable for measuring wall time. Missing timestamps cannot waive a required check.
+
+CI 排队时间仅在首次尝试时按 `created_at` 至 `run_started_at` 计算。重跑沿用原始创建时间，排队耗时未知。时间戳完整有效时，执行时长从运行开始算到最后一项作业完成。`queue_s` 和 `execution_s` 分别累加有记录的各次耗时。工作流和并行测试的时间可能重叠，不能把累计值当作实际经过时间。时间戳缺失不会免除必需检查。
+
 ## Compare the same workload / 比较同一任务
 
 From the source root, create a fresh absolute output path for a controlled comparison. The trial creates the report directory itself. Keep it outside your checkouts.
@@ -141,9 +158,9 @@ The event clock is monotonic within one process. On recovery the gap is estimate
 
 同一进程内使用单调时钟。恢复时按事件文件最后修改时间与本机时间估算停机间隔，负值按零处理。跨进程的中断区间不会拼接。批次总耗时包含停机时间。重建时先暂存全部报告，最后替换索引。统计失败不会授权额外的模型调用，也不会改变审核结论。
 
-Each token counter is totaled only if every recorded turn supplies it. Use `usage.reported_turns` to check completeness and inspect individual `usage` events for available counts. A sample with an incomplete event stream has no batch usage totals. Automatic cost estimation and policy tuning are outside phase 1.
+Each token counter is totaled only if every recorded turn supplies it. Use `usage.reported_turns` to check completeness and inspect individual `usage` events for available counts. A sample with an incomplete event stream has no batch usage totals. The reports do not estimate costs or tune policies.
 
-每个令牌字段都要在所有已记录的调用中有数据，才能计算批次总量。可用 `usage.reported_turns` 核对上报次数，也可以从单次 `usage` 事件查看已知计数。事件流不完整时，批次用量保持未知。第一阶段不估算费用或自动修改调度策略。
+每个令牌字段都要在所有已记录的调用中有数据，才能计算批次总量。可用 `usage.reported_turns` 核对上报次数，也可以从单次 `usage` 事件查看已知计数。事件流不完整时，批次用量保持未知。报告不会估算费用或自动调整调度策略。
 
 ## Data handling / 数据管理
 

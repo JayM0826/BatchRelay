@@ -100,6 +100,20 @@ class PaosTests(unittest.TestCase):
                 paos.checkpoint(self.root, 6, BRANCH, SHA)
             self.assertEqual(self.note.read_bytes(), bad)
 
+    def test_optional_anchors_bind_all_three_records_to_the_real_implementation(self):
+        origin = "b" * 40
+        branch = "relay/batch-6-" + origin[:10]
+        prefix = paos.reconciliation_anchor(6, branch, origin).encode() + b" caption\r\n"
+        for name in paos.CHECKPOINTS:
+            path = self.root / name
+            path.write_bytes(prefix + path.read_bytes().replace(BRANCH.encode(), branch.encode()))
+        with patch.object(paos, "_verify_checkout", return_value=STATUS):
+            paos.checkpoint(self.root, 6, branch, SHA, intake_base=origin)
+        for name in paos.CHECKPOINTS:
+            self.assertIn(prefix.replace(b"IMPL_PREFIX", SHA[:8].encode()),
+                          (self.root / name).read_bytes())
+        self.assertIn(SHA.encode(), self.note.read_bytes())
+
     def test_workflows_follow_path_filters_and_batch_six_requires_qemu(self):
         ci, boot, micro = "ci.yml", "qemu-boot.yml", "micro-sensor-bench.yml"
         self.assertEqual(paos.workflows(["README.md", "Cargo.dir/a", "cts-notes"]), [ci])

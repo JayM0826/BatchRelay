@@ -1,0 +1,124 @@
+# Opt-in reusable example. Copy to .github/workflows/ only after review.
+# Trusted default-branch pushes only. Keep existing required CI and PR tests.
+# Runners may expose default-branch caches to forks. Cache public inputs only.
+name: Verify with public inputs
+"on":
+  workflow_call:
+    inputs:
+      enabled:
+        type: boolean
+        default: false
+      qemu:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      inputs.enabled && github.event_name == 'push' &&
+      github.event.repository.fork == false && github.ref_protected &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Bind inputs to the runner, compiler, native target and reviewed locks
+        env:
+          QEMU: ${{ inputs.qemu }}
+        run: |
+          set -euo pipefail
+          test -s Cargo.lock
+          test -s rust-toolchain.toml
+          target="$(uname -m)-unknown-linux-gnu"
+          rustc -vV | grep -Fx "host: $target"
+          tools=$( { rustc -vV; cargo -V; sha256sum rust-toolchain.toml; } | sha256sum | cut -d' ' -f1)
+          lock=$(sha256sum Cargo.lock | cut -d' ' -f1)
+          qemu=off
+          if [[ "$QEMU" == true ]]; then
+            test -s ci/qemu-source.sha256
+            test -f ci/verify-qemu.sh
+            qemu=$(sha256sum ci/qemu-source.sha256 ci/verify-qemu.sh | sha256sum | cut -d' ' -f1)
+          fi
+          echo "CARGO_HOME=$RUNNER_TEMP/relay-cargo" >> "$GITHUB_ENV"
+          echo "TARGET=$target" >> "$GITHUB_ENV"
+          echo "INPUT_KEY=public-v1-$RUNNER_OS-$RUNNER_ARCH-$target-$tools-$lock-$qemu" >> "$GITHUB_ENV"
+
+      - name: Restore source archives only
+        id: restore
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          key: ${{ env.INPUT_KEY }}
+          path: |
+            ${{ runner.temp }}/relay-cargo/registry/cache
+            ${{ runner.temp }}/relay-qemu
+
+      - name: Verify restored inputs, fetch missing sources and verify again
+        env:
+          QEMU: ${{ inputs.qemu }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/check-inputs.py" <<'PY'
+          import hashlib, os, pathlib, re, tomllib
+          Path = pathlib.Path
+          crates = {}
+          for package in tomllib.loads(Path("Cargo.lock").read_text())["package"]:
+              if "source" in package:
+                  if package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+                      raise SystemExit("Only public crates.io dependencies are allowed")
+                  crates[package["name"] + "-" + package["version"] + ".crate"] = package["checksum"]
+          qemu = {}
+          if os.environ["QEMU"] == "true":
+              digest, name = Path("ci/qemu-source.sha256").read_text().split()
+              if not re.fullmatch(r"[0-9a-f]{64}", digest) or not re.fullmatch(
+                      r"qemu-[0-9]+\.[0-9]+\.[0-9]+\.tar\.xz", name):
+                  raise SystemExit("Expected one reviewed QEMU source digest and filename")
+              qemu[name] = digest
+              print(name)
+          for root, allowed in [(Path(os.environ["CARGO_HOME"]) / "registry/cache", crates),
+                                (Path(os.environ["RUNNER_TEMP"]) / "relay-qemu", qemu)]:
+              for path in [root, *root.rglob("*")]:
+                  if path.is_symlink():
+                      raise SystemExit("Unexpected symbolic link")
+                  if not path.exists() or path.is_dir():
+                      continue
+                  if not path.is_file() or path.stat().st_nlink != 1 or path.name not in allowed:
+                      raise SystemExit("Unexpected cache entry")
+                  with path.open("rb") as stream:
+                      if hashlib.file_digest(stream, "sha256").hexdigest() != allowed[path.name]:
+                          raise SystemExit("Input checksum mismatch")
+          PY
+          archive=$(python3 "$RUNNER_TEMP/check-inputs.py")
+          cargo fetch --locked --target "$TARGET"
+          if [[ "$QEMU" == true ]]; then
+            mkdir -p "$RUNNER_TEMP/relay-qemu"
+            file="$RUNNER_TEMP/relay-qemu/$archive"
+            if [[ ! -f "$file" ]]; then
+              curl --fail --location --proto '=https' --proto-redir '=https' \
+                --output "$file" "https://download.qemu.org/$archive"
+            fi
+            echo "QEMU_SOURCE=$file" >> "$GITHUB_ENV"
+          fi
+          python3 "$RUNNER_TEMP/check-inputs.py"
+
+      # Save before running project code. No target/, credentials, images or test results.
+      - name: Save only verified public archives
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          key: ${{ env.INPUT_KEY }}
+          path: |
+            ${{ runner.temp }}/relay-cargo/registry/cache
+            ${{ runner.temp }}/relay-qemu
+
+      - run: cargo test --workspace --frozen --target "$TARGET"
+      - name: Build and test using the verified source
+        if: inputs.qemu
+        run: bash ci/verify-qemu.sh "$QEMU_SOURCE" "$TARGET"

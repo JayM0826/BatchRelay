@@ -23,6 +23,21 @@ def min_turns(task, *, paos=False):
     return (count + 2 + int(paos)) if count else 3
 
 
+def configured_commands(plan, task):
+    """Stable 1-based numbering across validation, the early gate and final review."""
+    commands = []
+    if plan.get("adapter") == "paos":
+        from .paos import TESTS
+        commands.extend(TESTS)
+    commands.extend(plan["tests"])
+    for module in task.get("modules", []):
+        for key in ("tests", "acceptance"):
+            for argv in module.get(key, []):
+                if argv not in commands:
+                    commands.append(argv)
+    return commands
+
+
 def parse(path: Path):
     from .graph import validate_task
     from .resources import policy
@@ -35,14 +50,14 @@ def parse(path: Path):
     p = json.loads(raw.decode("utf-8-sig"))
     fields = {"repo", "branch", "revision", "first", "tasks", "tests", "workflows", "minutes",
               "adapter", "known_prs", "test_seconds", "ci_minutes", "turn_minutes", "feature_ci",
-              "pool", "context"}
+              "pool", "context", "context_policy", "test_policy", "reconcile_policy"}
     require(isinstance(p, dict) and not p.keys() - fields, "Unsupported plan fields")
     require(re.fullmatch("[0-9a-f]{40}", p["revision"]), "Pin the starting main SHA")
     require(type(p["first"]) is int and 1 <= p["first"] <= 999999, "Invalid batch number")
     require(type(p["tasks"]) is list and 1 <= len(p["tasks"]) <= 8, "Authorize 1 to 8 batches")
     for task in p["tasks"]:
         require(isinstance(task, dict) and {"goal", "allowed"} <= task.keys()
-                and not task.keys() - {"goal", "allowed", "modules", "context"}
+                and not task.keys() - {"goal", "allowed", "modules", "context", "contracts"}
                 and type(task["goal"]) is str
                 and 1 <= len(task["goal"].strip()) <= 3000, "Need one bounded goal per batch")
         paths(task["allowed"])
@@ -76,6 +91,22 @@ def parse(path: Path):
                                  ("turn_minutes", 35, 240), ("test_seconds", 300, 3600)):
         v = p.setdefault(name, default)
         require(type(v) is int and 1 <= v <= limit, "Invalid timeout")
+    if "context_policy" in p:
+        from .context import validate_policy
+        p["context_policy"] = validate_policy(p["context_policy"])
+    if "test_policy" in p:
+        from .testgate import validate_groups, validate_policy
+        p["test_policy"] = validate_policy(p["test_policy"])
+        for task in p["tasks"]:
+            validate_groups(p["test_policy"], len(configured_commands(p, task)))
+    if "reconcile_policy" in p:
+        from .reconcile import validate_policy
+        p["reconcile_policy"] = validate_policy(p["reconcile_policy"])
+        for task in p["tasks"]:
+            # A new acknowledgment and independent review must fit the original ceiling.
+            if "pool" in p:
+                require(p["pool"]["max_turns"] >= min_turns(task, paos=adapter == "paos") + 2,
+                        "Insufficient budget for base reconciliation")
     p["known_prs"] = {int(k): v for k, v in p.get("known_prs", {}).items()}
     p["digest"] = hashlib.sha256(raw).hexdigest()
     return p

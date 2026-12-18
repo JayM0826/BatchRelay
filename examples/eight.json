@@ -1,0 +1,92 @@
+{
+  "repo": "example-owner/example-python-project",
+  "branch": "main",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "first": 1,
+  "context": "Use Python 3.11 and its standard library. Keep the battery report pure and offline.",
+  "pool": {
+    "max_agents": 8,
+    "prioritize": 1,
+    "max_turns": 14,
+    "max_revisions": 1
+  },
+  "tasks": [
+    {
+      "goal": "Produce a battery summary from a comma-separated list of percentages, with fault and acceptance tests.",
+      "context": "All eight modules use the same baseline. Peer files arrive at integration. Use the frozen contract to write your own files and verify them in isolation.",
+      "contracts": {
+        "battery-v1": "readings.parse(raw) accepts only exact str values of one or more comma-separated ASCII decimal integers from 0 to 100. No signs, whitespace or leading zeros except 0. All invalid inputs raise ValueError. Return a tuple of ints. For a valid tuple, alarms.low_count(values) counts values below 20 and battery_mean.mean(values) returns the floor of their arithmetic mean. display.render(mean, low) returns exactly 'average={mean}, low={low}' with decimal values substituted. battery_report.report(raw) combines these functions and propagates ValueError. For '0,20,100' return 'average=40, low=1'."
+      },
+      "allowed": [
+        "readings.py", "alarms.py", "battery_mean.py", "display.py", "battery_report.py",
+        "tests/test_battery.py", "tests/test_invalid.py", "docs/battery.md"
+      ],
+      "modules": [
+        {
+          "id": "parse",
+          "kind": "implementation",
+          "goal": "Implement readings.parse with strict input checks and no conversion of invalid types.",
+          "allowed": ["readings.py"],
+          "consumes": ["battery-v1"],
+          "tests": [["python", "-B", "-c", "from readings import parse; assert parse('0,20,100') == (0,20,100)"]]
+        },
+        {
+          "id": "alarms",
+          "goal": "Implement alarms.low_count for the validated tuple.",
+          "allowed": ["alarms.py"],
+          "consumes": ["battery-v1"],
+          "tests": [["python", "-B", "-c", "from alarms import low_count; assert low_count((0,19,20)) == 2"]]
+        },
+        {
+          "id": "mean",
+          "goal": "Implement battery_mean.mean with integer arithmetic.",
+          "allowed": ["battery_mean.py"],
+          "consumes": ["battery-v1"],
+          "tests": [["python", "-B", "-c", "from battery_mean import mean; assert mean((19,20)) == 19"]]
+        },
+        {
+          "id": "render",
+          "goal": "Implement display.render with the exact punctuation and spaces in the contract.",
+          "allowed": ["display.py"],
+          "consumes": ["battery-v1"],
+          "tests": [["python", "-B", "-c", "from display import render; assert render(40,1) == 'average=40, low=1'"]]
+        },
+        {
+          "id": "report",
+          "kind": "integration",
+          "goal": "Compose the four specified functions in battery_report.report. Check syntax locally. The assembled pipeline is tested after integration.",
+          "allowed": ["battery_report.py"],
+          "consumes": ["battery-v1"],
+          "tests": [["python", "-B", "-c", "import ast,pathlib; ast.parse(pathlib.Path('battery_report.py').read_text('utf-8'))"]]
+        },
+        {
+          "id": "tests",
+          "kind": "tests",
+          "goal": "Write unittest cases covering the four helper APIs and complete reports. Use fixed expected outputs for boundaries, one sample and fractional averages.",
+          "allowed": ["tests/test_battery.py"],
+          "consumes": ["battery-v1"],
+          "tests": [["python", "-B", "-c", "import ast,pathlib; ast.parse(pathlib.Path('tests/test_battery.py').read_text('utf-8'))"]],
+          "acceptance": [["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_battery.py"]]
+        },
+        {
+          "id": "fault",
+          "kind": "fault",
+          "goal": "Write unittest cases for ValueError from both parse and report on empty fields, signed and padded numbers, non-ASCII digits, 101, spaces, newlines, bytes and booleans.",
+          "allowed": ["tests/test_invalid.py"],
+          "consumes": ["battery-v1"],
+          "tests": [["python", "-B", "-c", "import ast,pathlib; ast.parse(pathlib.Path('tests/test_invalid.py').read_text('utf-8'))"]],
+          "acceptance": [["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_invalid.py"]]
+        },
+        {
+          "id": "docs",
+          "kind": "docs",
+          "goal": "Document report(raw) with a valid example, threshold behavior and invalid inputs in English and Simplified Chinese.",
+          "allowed": ["docs/battery.md"],
+          "consumes": ["battery-v1"]
+        }
+      ]
+    }
+  ],
+  "tests": [["python", "-B", "-m", "unittest", "discover", "-s", "tests"]],
+  "workflows": ["ci.yml"]
+}
