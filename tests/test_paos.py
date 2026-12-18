@@ -50,6 +50,21 @@ class PaosTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             paos._validate(dict(PAYLOAD, batch=7), 7, SHA)
 
+    def test_batch_7_handover_records_blockers_without_authorizing_launch(self):
+        blocked = dict(PAYLOAD, batch=7, blockers="Review pending / 等待审核")
+        good = ["", "refs/heads/main", SHA, "", paos._ORIGIN]
+
+        def read_brief(payload, **kwargs):
+            with patch.object(paos, "_run", side_effect=good + [json.dumps(payload)]), \
+                    patch.object(paos, "_DIGEST", sha256(b"test").hexdigest()):
+                return paos.brief(self.root, 7, SHA, **kwargs)
+
+        self.assertEqual(read_brief(blocked, intake=False), blocked)
+        with self.assertRaisesRegex(RuntimeError, "unresolved blockers"):
+            read_brief(blocked)
+        with self.assertRaisesRegex(RuntimeError, "authority"):
+            read_brief(dict(blocked, launch_authorized=True), intake=False)
+
     def test_brief_verifies_local_context_before_invoking_generator(self):
         good = ["", "refs/heads/main", SHA, "", paos._ORIGIN]
         for i, wrong in enumerate(["subdir/", "refs/heads/topic", "c" * 40, "?? dirty\0",
