@@ -7,6 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import history, metrics
 from .checks import run_test
 from .codex import Codex, resolve_codex
 from .config import min_turns, parse, require
@@ -57,10 +58,21 @@ def _preview(plan):
 def cli(argv=None):
     parser = argparse.ArgumentParser(prog="batchrelay")
     parser.add_argument("command", choices=["plan", "doctor", "status", "run", "recover",
-                                             "stop", "clear-stop"])
+                                             "stop", "clear-stop", "metrics", "history"])
     parser.add_argument("profile", type=Path, help="Absolute or relative trusted plan outside Git")
     parser.add_argument("--through", type=int, help="Last authorized batch, inclusive")
+    parser.add_argument("--batch", type=int, help="Metrics for a local batch (default latest)")
+    parser.add_argument("--limit", type=int, help="History rows to display (default 30)")
+    parser.add_argument("--rebuild", action="store_true", help="Rebuild local reports from journals")
     args = parser.parse_args(argv)
+    if args.batch is not None and (args.command != "metrics" or args.batch < 1):
+        parser.error("--batch requires metrics and a positive batch number")
+    if (args.limit is not None or args.rebuild) and args.command != "history":
+        parser.error("--limit and --rebuild are only available with history")
+    if args.limit is not None and not 0 < args.limit < 2**63:
+        parser.error("--limit must be positive")
+    if args.command in ("metrics", "history") and args.through is not None:
+        parser.error("--through does not apply to local reports")
     plan = parse(args.profile)
     if args.command == "plan":
         print(json.dumps(_preview(plan), indent=2))
@@ -68,6 +80,17 @@ def cli(argv=None):
     repo, first = plan["repo"], plan["first"]
     api = GitHub(repo, plan["branch"], plan["known_prs"])
     root = home() / "runs" / repo.lower()
+    if args.command == "metrics":
+        numbers = metrics.journal_numbers(root)
+        require(numbers and (args.batch is None or args.batch in numbers), "No such local batch")
+        summary, _ = metrics.snapshot(Journal(root, args.batch or numbers[-1]))
+        print(json.dumps(summary, indent=2, allow_nan=False))
+        return
+    if args.command == "history":
+        if args.rebuild:
+            metrics.rebuild(root)
+        print(json.dumps(history.rows(root, args.limit or 30), indent=2, allow_nan=False))
+        return
     stop = root / "STOP"
     if args.command == "status":
         rows = [Journal(root, int(x.name)).summary() for x in root.glob("*")

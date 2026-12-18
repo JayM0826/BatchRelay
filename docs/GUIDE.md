@@ -1,6 +1,6 @@
 # Your first BatchRelay project · 第一次使用 BatchRelay
 
-[Preview / 预览](#preview) · [Local trial / 本地试跑](#trial) · [GitHub setup / 接入仓库](#configure) · [Run / 运行](#operate) · [Recovery / 恢复](#recovery)
+[Preview / 预览](#preview) · [Local trial / 本地试跑](#trial) · [GitHub setup / 接入仓库](#configure) · [Run / 运行](#operate) · [Metrics / 指标](#metrics) · [Recovery / 恢复](#recovery)
 
 **Start offline.** The first two steps use Windows PowerShell, Python 3.11+ and Git. Open PowerShell at the root of a trusted BatchRelay source checkout containing `batchrelay/`, `examples/` and `benchmarks/`. Keep that window open to reuse the variables. No package installation, GitHub login or Codex quota is needed for these steps.
 
@@ -58,18 +58,24 @@ The [trial](../benchmarks/trial.py) creates a separate temporary Git repository 
 
 ```powershell
 $report = Join-Path $demo "trial.json"
-python -B -m benchmarks.trial --agents 1,2 --modules 2 --repeat 1 --delay 2 --output "$report"
+$trialReports = Join-Path $demo "reports"
+python -B -m benchmarks.trial --agents 1,2 --modules 2 --repeat 1 --delay 2 --output "$report" --report-dir "$trialReports"
 if ($LASTEXITCODE -ne 0) { throw "Trial failed. Check the report." }
 $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
 $result.runs | Format-Table agents,ok,peak_workers,overlap_s,elapsed_s
 $result.runs | Format-Table agents,workspaces,sessions,shared_context_workers
 $result.summary.'2'
+Get-ChildItem -LiteralPath $trialReports -Recurse -Filter report.html
 ```
+
+`--output` saves the comparison in a new JSON file. `--report-dir` keeps per-run reports after the temporary test repositories disappear. Give it an absolute path to a **new directory** and let the trial create it. Use a fresh path for each comparison.
+
+`--output` 将对比结果保存为新的 JSON 文件。使用 `--report-dir`，临时测试仓库清理后仍可查看每次试跑的报告。传入**尚不存在的目录的绝对路径**，由基准程序创建目录。每次对比都要换新路径。
 
 - Check `ok` and `completed` first. Both runs should pass. Each should report two workspaces, four sessions and `shared_context_workers = 2`.
 - 先看 `ok` 和 `completed`。两次都应通过，每次应有两个工作区、四个会话，两个开发会话均收到共享上下文。
-- `peak_workers = 2` and positive `overlap_s` show concurrent worker turns. `speedup_vs_1` divides the one-worker median by the comparison median. Above 1 means faster. Inspect `phase_s` if the overall run is slow.
-- `peak_workers = 2` 且 `overlap_s` 大于 0 表示两个开发会话确有重叠。`speedup_vs_1` 是单并发耗时中位数除以对照组耗时中位数，大于 1 才代表总耗时缩短。若整体偏慢，可查看 `phase_s` 分解各阶段耗时。
+- `peak_workers = 2` and positive `overlap_s` show concurrent worker turns. Check `phase_s` to see where time went. Compare only identical tasks under the same mode and conditions. `speedup_vs_1` divides the median successful elapsed time at limit 1 by that at the comparison limit. A value above 1 means less total time. No successful baseline or comparison leaves the ratio unknown.
+- `peak_workers = 2` 且 `overlap_s` 大于 0 表示两个开发会话确有重叠。可用 `phase_s` 查看各阶段耗时。只比较同一模式和条件下的相同任务。`speedup_vs_1` 是并发上限为 1 的成功试跑总耗时中位数除以对照组相应的中位数，大于 1 表示总耗时缩短。任一组缺少成功样本时，加速比未知。
 
 In one Windows run the workers overlapped for 1.96 s, yet elapsed time rose from 16.40 s to 22.70 s. Integration alone took 8.31 s in the second run. A single small trial checks the setup. For a comparison, choose a fresh report filename, use `--repeat 3` and keep the workload fixed. `--live` consumes real Codex quota and enables host capacity checks by default.
 
@@ -173,6 +179,25 @@ python -B -m batchrelay status "$plan"
 Follow `wave`, `peak_workers` and `turns`. `pr_open` means merge checks are pending. `merged` still requires post-merge verification and handover. Look for `phase = complete` and match `merged` to the GitHub merge commit. The issue and PR contain the handover and CI links.
 
 关注 `wave`、`peak_workers` 和 `turns`。`pr_open` 表示还在等待合并检查，`merged` 之后仍需验证主线并交接。看到 `phase = complete` 后，将 `merged` 与 GitHub 合并提交核对。议题和 PR 中可查看交接记录及 CI 链接。
+
+<a id="metrics"></a>
+### Inspect a recorded batch · 查看已有批次的指标
+
+**v0.3 phase 1** records measurements locally. After the first delivery attempt, use the same external plan. The following commands read local data without GitHub access, a Codex CLI or a login. They neither start work nor change scheduling policy.
+
+**v0.3 第一阶段**在本地记录指标。首次尝试交付后，使用同一份外部计划查询。以下命令读取本地数据，无需访问 GitHub、安装 Codex CLI 或登录，也不会启动任务或自动调整调度策略。
+
+```powershell
+python -B -m batchrelay metrics "$plan" --batch 1
+python -B -m batchrelay history "$plan" --limit 10
+$repo = (Get-Content -Raw -LiteralPath $plan | ConvertFrom-Json).repo.ToLowerInvariant()
+$metrics = Join-Path $env:LOCALAPPDATA "BatchRelay\runs\$repo\metrics"
+Get-ChildItem -LiteralPath $metrics -Recurse -Filter *.html
+```
+
+Open `batch-001/report.html` for the timeline or `history.html` to compare batches. Check `status` for delivery and `coverage` for the evidence available. For older runs, `python -B -m batchrelay history "$plan" --limit 10 --rebuild` rebuilds the local history from preserved journals and available v0.3 events. A `legacy` record cannot show actual worker overlap. See [metrics and data handling](METRICS.md).
+
+打开 `batch-001/report.html` 查看时间线，或打开 `history.html` 对比各批。用 `status` 核对交付结果，用 `coverage` 判断数据完整性。已有旧批次时，运行 `python -B -m batchrelay history "$plan" --limit 10 --rebuild` 可从保留的日志和现有 v0.3 事件重建本地历史。标记为 `legacy` 的旧记录无法还原开发会话的实际重叠时长。详见[指标与数据管理](METRICS.md)。
 
 <a id="recovery"></a>
 ## 5. Stop and recover · 停止与恢复

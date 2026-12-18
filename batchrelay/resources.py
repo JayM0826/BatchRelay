@@ -89,31 +89,47 @@ def _free_mib() -> int:
     raise OSError("Memory statistics unavailable")
 
 
-def _capacity(pool: dict) -> int:
+def _capacity(pool: dict, sample: dict | None = None) -> int:
+    # Capture the readings used by this exact decision. Never probe again for
+    # telemetry, or report disabled and unavailable sensors as zero.
+    if sample is None:
+        sample = {}
     slots = pool["max_agents"]
     try:
         if pool["cpu_limit_percent"]:
             cpus = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
                     else os.cpu_count())
-            slots = min(slots, cpus or 1)
-            if slots > 1 and _load_percent(int(time.monotonic())) >= pool["cpu_limit_percent"]:
-                return 1
+            if (cpus or 1) < slots:
+                slots = cpus or 1
+                sample["reason"] = "cpu" if cpus else "probe"
+            if slots > 1:
+                sample["cpu_percent"] = _load_percent(int(time.monotonic()))
+                if sample["cpu_percent"] >= pool["cpu_limit_percent"]:
+                    sample["reason"] = "cpu"
+                    return 1
         unit = pool["memory_per_weight_mib"]
         if unit and slots > 1:
             # Reserve potential peak growth for *all* running jobs, including
             # launches whose process memory has not yet appeared in the OS.
-            slots = min(slots, (_free_mib() - pool["reserve_memory_mib"]) // unit)
+            sample["free_mib"] = _free_mib()
+            memory_slots = (sample["free_mib"] - pool["reserve_memory_mib"]) // unit
+            if memory_slots < slots:
+                sample["reason"] = "memory"
+                slots = memory_slots
     except (OSError, ValueError, AttributeError):
+        sample["reason"] = "probe"
         return 1
     return max(1, slots)
 
 
-def available(pool: dict, active: list[int], remaining_turns: int, reserve_turns: int) -> int:
+def available(pool: dict, active: list[int], remaining_turns: int, reserve_turns: int,
+              *, sample: dict | None = None) -> int:
     """Return free weight units for the next job, or zero without a usable turn.
 
     Each dispatch costs one call regardless of weight. The caller must charge
     it and recheck before the next dispatch. When idle and the result is
-    positive, one overweight job may run alone.
+    positive, one overweight job may run alone. The optional sample receives
+    the reason for waiting and any host measurements used for this decision.
     """
     limits = policy(pool)
     if (type(active) is not list or
@@ -123,6 +139,17 @@ def available(pool: dict, active: list[int], remaining_turns: int, reserve_turns
         raise RuntimeError("Invalid remaining or reserved turn count")
     calls = min(remaining_turns, limits["max_turns"]) - reserve_turns
     used = sum(active)
+    if sample is not None:
+        sample.clear()
     if calls <= 0 or used >= limits["max_agents"]:
+        if sample is not None:
+            sample["reason"] = ("budget" if calls <= 0 else
+                                "pool" if len(active) >= limits["max_agents"] else "weight")
         return 0
-    return max(0, _capacity(limits) - used)
+    slots = _capacity(limits) if sample is None else _capacity(limits, sample)
+    if sample is not None:
+        if slots > used:
+            sample["reason"] = "available"
+        else:
+            sample.setdefault("reason", "weight")
+    return max(0, slots - used)

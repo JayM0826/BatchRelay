@@ -1,12 +1,14 @@
 # ![BatchRelay · Split a plan across up to 8 workers, review the result and merge](docs/relay.svg)
 
-[简体中文](README.zh-CN.md) · [Operator guide](docs/GUIDE.md) · [Example plans](examples/) · [Design and benchmarks](docs/ADR-002.md)
+[简体中文](README.zh-CN.md) · [Operator guide](docs/GUIDE.md) · [Metrics and reports](docs/METRICS.md) · [Example plans](examples/) · [Design and benchmarks](docs/ADR-002.md)
 
 **Run up to eight Codex agents in parallel and bring their work together in one reviewed pull request per batch.**
 
 BatchRelay is a Windows command-line tool for maintainers of trusted GitHub repositories. You define what each module owns, which changes depend on one another and which tests must pass. One coordinator handles Git, testing, independent AI review, GitHub checks, merge and handover.
 
 Use it when you can split a change across files and test the parts independently. Declare prerequisites in `depends_on` and exclusive interfaces in `interfaces` under `tasks[].modules`. For a tightly coupled change, use the [single-writer plan](examples/python.json).
+
+**v0.3 · Phase 1** adds local reports. See when workers actually overlapped, which stages took time, and whether the first test suite and review passed. Compare recent batches in an offline HTML report. Measurements never change your scheduling policy automatically.
 
 ## Preview your first batch offline
 
@@ -46,6 +48,18 @@ labels  ─┘
 
 Host checks guide scheduling. They do not enforce memory quotas or estimate account charges. See [scheduling and resource limits](docs/ADR-002.md).
 
+## Read a batch timeline
+
+For a project with a recorded batch 1, use its external plan. These local queries need Python only. They launch no workers and make no network calls.
+
+```powershell
+$plan = 'C:\RelayPlans\project.json'
+python -B -m batchrelay metrics "$plan" --batch 1
+python -B -m batchrelay history "$plan" --limit 10
+```
+
+Check `coverage` first. Older journals show `legacy` and cannot establish how long workers overlapped. With complete data, compare `concurrency.overlap_s` with `elapsed_s` and the time spent in tests, review and CI. Use the [metrics guide](docs/METRICS.md) to open the timeline, rebuild history or compare the same workload at different worker limits. Keep reports private.
+
 ## What eight workers achieved
 
 In the [PR #12 trial](https://github.com/JayM0826/BatchRelay/pull/12), real Codex sessions implemented the same eight independent Python modules in a temporary Git repository. All three final runs passed integrated tests and review.
@@ -56,7 +70,9 @@ In the [PR #12 trial](https://github.com/JayM0826/BatchRelay/pull/12), real Code
 | Parallel | 8 | 41.5 s | 106.1 s |
 | Parallel repeat | 8 | 52.0 s | 100.0 s |
 
-The measured speedup was **2.95–3.13×** including local integration, testing and review. Remote services were simulated, excluding GitHub CI and publication. The serial run overlapped other regression tests. Earlier trials hit Git checks. The final fixture pinned LF line endings. This small sample cannot predict speedups for other repositories.
+PR #12 reported **2.95–3.13×** for the individual comparisons above, including local integration, testing and review. Remote services were simulated, excluding GitHub CI and publication. The serial run overlapped other regression tests. Earlier trials hit Git checks. The final fixture pinned LF line endings. This small sample cannot predict speedups for other repositories.
+
+For a new benchmark, compare median elapsed times of successful runs on the same task and baseline, holding the test and review conditions fixed. Report failed attempts too. Scripted trials exercise the coordinator. Only `--live` measures real Codex calls and consumes quota.
 
 ## Run on a trusted repository
 

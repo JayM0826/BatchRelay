@@ -7,7 +7,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import paos
+from . import metrics, paos
+from .codex import capture_usage
 from .checks import run_test
 from .config import require
 from .context import Context, publishable
@@ -54,6 +55,7 @@ class Engine:
         self.base_branch = policy["branch"]
         self._ledger = threading.Lock()
         self._active_workers = 0
+        self.trial_mode, self.codex_version = "production", None
 
     def flows(self, paths, n=None):
         extra = paos.workflows(paths, n) if self.is_paos else []
@@ -123,9 +125,27 @@ class Engine:
                 j.update(turns=used + 1)
             previous = j.data["sessions"].get(role)
         try:
-            thread, msg = self.agent.run(repo.path, BOUNDARY + prompt, writable, previous,
-                                         lambda tid: j.bind(role, tid), check,
-                                         self.p["turn_minutes"] * 60)
+            # The single-agent writer shares the integrator's session, but only
+            # its development turn contributes to the worker concurrency graph.
+            if worker:
+                identity = dict(role="worker", module=role.removeprefix("module-"))
+            elif role.startswith("repair-"):
+                identity = dict(role="repair")
+            elif writable and "dependencies" not in j.data and not j.data.get("revisions"):
+                identity = dict(role="developer")
+            else:
+                identity = dict(role=role)
+
+            def usage(counts):
+                j.metrics.emit("usage", **identity, **counts)
+
+            message = BOUNDARY + prompt
+            with (j.metrics.span("turn", **identity, writable=writable, resume=bool(previous),
+                                 prompt_bytes=len(message.encode("utf-8"))),
+                  capture_usage(usage)):
+                thread, msg = self.agent.run(repo.path, message, writable, previous,
+                                             lambda tid: j.bind(role, tid), check,
+                                             self.p["turn_minutes"] * 60)
         finally:
             if worker:
                 with self._ledger:
@@ -157,8 +177,10 @@ class Engine:
         commands = self.commands(j.n)
         for k, cmd in enumerate(commands, 1):
             print(f"#{j.n} sandbox test {k}/{len(commands)}", flush=True)
-            self.test(self.exe, repo.path, cmd, j.check, self.p["test_seconds"])
-            repo.assert_clean(j.data["head"])
+            with j.metrics.span("test", scope="candidate", group=k,
+                                attempt=1 + len(j.data.get("revisions", []))):
+                self.test(self.exe, repo.path, cmd, j.check, self.p["test_seconds"])
+                repo.assert_clean(j.data["head"])
         j.mark("tested", passed=len(commands), test_evidence={
             "revision": j.data["head"],
             "checks": [{"name": test_label(cmd, k), "exit_code": 0}
@@ -277,7 +299,11 @@ class Engine:
                         "and return blocked if any obstacle remains.\n")
             if self.is_paos:
                 work += "\n" + paos.instructions(n, branch)
-            report = self.writer(j, repo, role, work + "\n" + job)
+            if d.get("retried"):
+                with j.metrics.span("stage", stage="draft_retry"):
+                    report = self.writer(j, repo, role, work + "\n" + job)
+            else:
+                report = self.writer(j, repo, role, work + "\n" + job)
             j.mark("reported", report=report)
             require(report["status"] == "ready", "Development reported a blocker")
             head = repo.commit(d["title"], allowed, exclude)
@@ -309,17 +335,24 @@ class Engine:
         repair = None
         j.mark("developing")
         while True:
-            head = self.write_changes(j, repo, task, job, repair)
+            if repair:
+                with j.metrics.span("stage", stage="repair"):
+                    head = self.write_changes(j, repo, task, job, repair)
+            else:
+                head = self.write_changes(j, repo, task, job)
             repo.assert_clean(head)
             for rejected in d.get("revisions", []):
                 require(repo.paths(rejected["head"], head), "Repair repeated a rejected tree")
             paths = repo.paths(d["base"], head)
             require(paths, "Empty candidate")
             j.mark("candidate", head=head, paths=paths, required=self.flows(paths, j.n))
-            self.tests(j, repo)
-            review = self.review(j, repo, job)
-            require(review["head"] == head and review["verdict"] in ("approve", "reject"),
-                    "Review did not approve the current head")
+            with j.metrics.span("stage", stage="test_suite"):
+                self.tests(j, repo)
+            with j.metrics.span("stage", stage="review"):
+                review = self.review(j, repo, job)
+                require(review["head"] == head and review["verdict"] in ("approve", "reject"),
+                        "Review did not approve the current head")
+                j.metrics.emit("review", verdict=review["verdict"])
             repo.assert_clean(head)
             self.guard(j)
             if review["verdict"] == "approve":
@@ -368,12 +401,13 @@ class Engine:
         base, head = d["base"], d["head"]
         branch, title, issue = d["branch"], d["title"], d["issue"]
         j.mark("publishing")
-        repo.push(head)
-        j.check()
-        pr = self.api.pull(branch, title, f"Tracks #{issue}\n\nBase {base}\n\nCandidate {head}\n\n"
-                           f"Independent read-only Codex review passed. {d['passed']} local test "
-                           "groups passed. This is an automated report, with no human approval claim.")
-        j.mark("pr_open", pr=pr)
+        with j.metrics.span("stage", stage="publish"):
+            repo.push(head)
+            j.check()
+            pr = self.api.pull(branch, title, f"Tracks #{issue}\n\nBase {base}\n\nCandidate {head}\n\n"
+                               f"Independent read-only Codex review passed. {d['passed']} local test "
+                               "groups passed. This is an automated report, with no human approval claim.")
+            j.mark("pr_open", pr=pr)
         self.deliver(j, repo)
 
     def deliver(self, j, repo):
@@ -390,7 +424,8 @@ class Engine:
             return (self.api.ci(head, "pull_request", d["required"], branch, n)
                     and pr["mergeable"] is True and pr["mergeable_state"] == "clean")
         if d["phase"] == "pr_open":
-            self.wait(j, ready)
+            with j.metrics.span("stage", stage="pr_wait"):
+                self.wait(j, ready)
             synthetic = repo.verify_pr(n, base, head)
             repo.assert_clean(head)
             self.guard(j)
@@ -399,7 +434,8 @@ class Engine:
             require(self.api.main() == base, "Main drift before merge")
             j.mark("merging", synthetic=synthetic, checks=self.api.links.get(head, []))
             j.check()
-            merged = self.api.merge(n, head, base, branch)
+            with j.metrics.span("stage", stage="merge"):
+                merged = self.api.merge(n, head, base, branch)
             j.mark("merged", merged=merged)
         if d["phase"] == "merging":
             # Never replay a PUT after an ambiguous network response.
@@ -409,7 +445,8 @@ class Engine:
             j.mark("merged", merged=pr["merge_commit_sha"])
         merged = d["merged"]
         repo.verify_merged(merged, base, head)
-        self.wait(j, lambda: self.api.ci(merged, "push", d["required"], self.base_branch))
+        with j.metrics.span("stage", stage="main_wait"):
+            self.wait(j, lambda: self.api.ci(merged, "push", d["required"], self.base_branch))
         require(self.api.main() == merged, "Main advanced before handover")
         if self.is_paos:
             paos.brief(repo.path, j.n + 1, merged, intake=False)
@@ -429,11 +466,12 @@ class Engine:
                     f"{d.get('turns', 'unknown')} turns · {elapsed}s · cost unknown / 费用未知\n\n"
                     "A matching plan is required for further work. 后续批次以外部授权计划为准。")
             j.mark("handover", handover=body, elapsed=elapsed)
-        self.api.comment_once(n, d["handover"])
-        j.check()
-        self.api.comment_once(d["issue"], d["handover"])
-        j.check()
-        self.api.close(d["issue"])
+        with j.metrics.span("stage", stage="handover"):
+            self.api.comment_once(n, d["handover"])
+            j.check()
+            self.api.comment_once(d["issue"], d["handover"])
+            j.check()
+            self.api.close(d["issue"])
         j.mark("complete", halt=None)
 
     def run(self, through, recover=False, *, preflight=None):
@@ -459,29 +497,33 @@ class Engine:
                 # Recovery can finish a delivery and then enter a fresh batch.
                 # Probe before the first claim or retry, without touching its journal.
                 if preflight is not None and (not d or d["phase"] in ("claimed", "verified", "reported")):
-                    preflight()
+                    self.codex_version = preflight()
                     preflight = None
                     j.check()
-                try:
-                    if d and d["phase"] == "reported":
-                        self.retry_draft(j, p["tasks"][n-first])
-                    elif d and d["phase"] not in ("claimed", "verified"):
-                        repo = self.checkout(j.dir / ("recover-" + uuid.uuid4().hex[:8]),
-                                             self.url, self.base_branch)
-                        repo.recover(d["branch"], d["head"])
-                        self.deliver(j, repo)
-                    else:
-                        path = j.dir / "src"
-                        if not d:
-                            j.claim(plan=p["digest"], base=base, deadline=time.time() + p["minutes"] * 60,
-                                    branch=f"relay/batch-{n}-{base[:10]}")
-                        else:
-                            path = j.dir / ("intake-" + uuid.uuid4().hex[:8])
-                        repo, brief, required = self.prepare(path, n, base)
-                        j.mark("verified", initial_ci=required)
-                        self.develop(j, repo, p["tasks"][n-first], brief)
-                    base = j.data["merged"]
-                except BaseException as e:
-                    if j.data:
+                resumed = bool(d)
+                if not resumed:
+                    j.claim(plan=p["digest"], base=base, deadline=time.time() + p["minutes"] * 60,
+                            branch=f"relay/batch-{n}-{base[:10]}", metrics_schema=1)
+                with metrics.record_batch(j, resumed, self.trial_mode, self.codex_version):
+                    try:
+                        self._execute_batch(j, p["tasks"][n-first], base, resumed)
+                        base = j.data["merged"]
+                    except BaseException as e:
                         j.mark(j.data["phase"], halt=type(e).__name__)
-                    raise
+                        raise
+
+    def _execute_batch(self, j, task, base, resumed):
+        d = j.data
+        if d["phase"] == "reported":
+            self.retry_draft(j, task)
+        elif d["phase"] not in ("claimed", "verified"):
+            repo = self.checkout(j.dir / ("recover-" + uuid.uuid4().hex[:8]),
+                                 self.url, self.base_branch)
+            repo.recover(d["branch"], d["head"])
+            self.deliver(j, repo)
+        else:
+            path = j.dir / ("intake-" + uuid.uuid4().hex[:8] if resumed else "src")
+            with j.metrics.span("stage", stage="intake"):
+                repo, brief, required = self.prepare(path, j.n, base)
+            j.mark("verified", initial_ci=required)
+            self.develop(j, repo, task, brief)
