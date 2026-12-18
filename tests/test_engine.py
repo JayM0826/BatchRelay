@@ -48,7 +48,8 @@ class Fixture:
     def run(self, through=6, recover=False):
         with redirect_stdout(StringIO()):
             Engine(self.policy, self.root, self.api, self.agent, "codex",
-                   checkout=self.checkout, test=self.test, poll=0).run(through, recover)
+                   checkout=self.checkout, test=self.test, poll=0).run(
+                       through, recover, preflight=self.agent.probe)
 
     def journal(self, n=6):
         return Journal(self.root, n).data
@@ -128,6 +129,27 @@ class EngineTests(unittest.TestCase):
         f.run(7)
         self.assertEqual(f.api.merge.call_count, 2)
         self.assertEqual(f.agent.run.call_count, 6)
+
+    def test_probe_once_for_two_batches_and_never_for_completed_work(self):
+        f = self.f
+        f.run(7)
+        f.run(7, recover=True)
+        f.run(7)
+        f.agent.probe.assert_called_once_with()
+
+    def test_failed_probe_preserves_recoverable_intake(self):
+        f = self.f
+        f.api.ci.return_value = False
+        with self.assertRaises(RuntimeError):
+            f.run()
+        f.agent.probe.side_effect = RuntimeError("login")
+        for phase in ("claimed", "verified"):
+            Journal(f.root, 6).mark(phase)
+            old = f.journal()
+            with self.assertRaisesRegex(RuntimeError, "login"):
+                f.run(recover=True)
+            self.assertEqual(f.journal(), old)
+        f.api.issue.assert_not_called()
 
     def test_outside_mandate_and_simultaneous_writer(self):
         for n in (5, 8):
@@ -220,6 +242,7 @@ class EngineTests(unittest.TestCase):
         self.assertIn("PR evidence", body)
         self.assertIn("main evidence", body)
         f.api.close.assert_not_called()
+        f.agent.probe.side_effect = AssertionError("handover needs no model")
         f.run(recover=True)
         f.repos[1].verify_merged.assert_called_once_with(MERGE, BASE, HEAD)
         self.assertEqual(f.api.comment_once.call_args_list, [call(11, body), call(10, body)] * 2)
@@ -262,6 +285,12 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "blocker"):
             f.run()
         f.report.update(status="ready")
+        old = f.journal()
+        f.agent.probe.side_effect = RuntimeError("login")
+        with self.assertRaisesRegex(RuntimeError, "login"):
+            f.run(recover=True)
+        self.assertEqual(f.journal(), old)
+        f.agent.probe.side_effect = None
         f.run(recover=True)
         self.assertEqual(f.journal()["phase"], "complete")
         self.assertEqual(f.journal()["original_report"]["status"], "blocked")
@@ -425,6 +454,12 @@ class EngineTests(unittest.TestCase):
         f.api.close.assert_not_called()
         self.assertFalse((f.root / "7").exists())
         f.api.ci.side_effect = None
+        f.agent.probe.side_effect = RuntimeError("login")
+        with self.assertRaisesRegex(RuntimeError, "login"):
+            f.run(7, recover=True)
+        self.assertEqual(f.journal()["phase"], "complete")
+        self.assertFalse((f.root / "7").exists())
+        f.agent.probe.side_effect = None
         f.run(7, recover=True)
         self.assertEqual(f.agent.run.call_count, 6)
         self.assertEqual(f.api.merge.call_count, 2)

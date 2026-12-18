@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ class Preview(unittest.TestCase):
         out, err = StringIO(), StringIO()
         with (patch.object(app, "GitHub") as github, patch.object(app, "Codex") as codex,
               patch.object(app, "home") as home, patch.object(app.shutil, "which") as tools,
-              patch.object(app.subprocess, "run") as process, redirect_stdout(out), redirect_stderr(err)):
+              patch.object(subprocess, "run") as process, redirect_stdout(out), redirect_stderr(err)):
             app.cli(["plan", str(self.file)])
         for call in (github, codex, home, tools, process):
             call.assert_not_called()
@@ -89,16 +90,46 @@ class Preview(unittest.TestCase):
         self.file.write_text(json.dumps(self.plan), encoding="utf-8")
         out = StringIO()
         checkout = Mock(spec=["path", "assert_clean"])
-        with (patch.object(app, "GitHub"), patch.object(app, "Codex"),
+        with (patch.object(app, "GitHub"), patch.object(app, "Codex") as codex,
               patch.object(app, "home", return_value=self.file.parent),
+              patch.object(app, "resolve_codex", return_value=sys.executable),
               patch.object(app.shutil, "which", return_value=sys.executable),
-              patch.object(app.subprocess, "run", return_value=Mock(returncode=0)),
               patch.object(app.Engine, "prepare", return_value=(checkout, {}, ["ci"])),
               patch.object(app, "run_test") as probe, redirect_stdout(out)):
+            codex.return_value.probe.return_value = "0.179.0"
             app.cli(["doctor", str(self.file)])
+        self.assertEqual(json.loads(out.getvalue())["codex_version"], "0.179.0")
         self.assertEqual(json.loads(out.getvalue())["test_groups"], len(paos.TESTS) + 2)
         probe.assert_called_once()
-        self.assertEqual(probe.call_args.args[2], ["python", "-I", "-B", "-c", "print(1)"])
+        codex.assert_called_once_with(sys.executable)
+        self.assertEqual(probe.call_args.args[0], sys.executable)
+        self.assertEqual(probe.call_args.args[2], ["python", "-I", "-B", "-c", app._SANDBOX_PROBE])
+
+    def test_sandbox_probe_requires_external_scratch_and_read_only_checkout(self):
+        scratch = self.file.parent
+        with (patch.dict(os.environ, {"TEMP": str(scratch)}),
+              patch.object(Path, "cwd", return_value=scratch / "src"),
+              patch.object(Path, "open", side_effect=PermissionError)):
+            exec(app._SANDBOX_PROBE)
+            with patch.object(Path, "cwd", return_value=scratch):
+                with self.assertRaisesRegex(RuntimeError, "scratch"):
+                    exec(app._SANDBOX_PROBE)
+            with patch.object(Path, "open"), self.assertRaisesRegex(RuntimeError, "Writable"):
+                exec(app._SANDBOX_PROBE)
+
+    def test_run_and_recover_stop_before_claim_if_probe_fails(self):
+        self.file.write_text(json.dumps(self.plan), encoding="utf-8")
+        with (patch.object(app, "GitHub"), patch.object(app, "Codex") as codex,
+              patch.object(app, "home", return_value=self.file.parent),
+              patch.object(app, "resolve_codex", return_value=sys.executable),
+              patch.object(app.shutil, "which", return_value=sys.executable),
+              patch.object(app.Engine, "prepare") as prepare):
+            codex.return_value.probe.side_effect = RuntimeError("Codex login check failed")
+            for command in ("run", "recover"):
+                with self.assertRaisesRegex(RuntimeError, "login"):
+                    app.cli([command, str(self.file), "--through", "12"])
+            prepare.assert_not_called()
+            self.assertFalse((self.file.parent / "runs" / "example" / "private" / "12").exists())
 
     def test_offline_entrypoint_rejects_cycle_without_echoing_profile(self):
         self.task["modules"] = [dict(id="one", goal="private-module",

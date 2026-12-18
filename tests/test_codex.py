@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -38,6 +39,41 @@ class CodexTests(unittest.TestCase):
         with patch.object(self.client, "_command", return_value=[sys.executable, "-I", "-c", code]):
             return self.client.run(self.root, "--resume\nask", False, expected,
                                    self.ids.append, check, 30)
+
+    def test_preflight_uses_worker_environment_and_never_sends_a_prompt(self):
+        with (patch.dict(os.environ, {"GH_TOKEN": "private", "CODEX_HOME": "login-home"}),
+              patch("batchrelay.codex.subprocess.run") as run):
+            run.return_value = subprocess.CompletedProcess([], 0, b"codex-cli 0.179.0\r\n")
+            self.assertEqual(self.client.probe(), "0.179.0")
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs["env"], _environment())
+                self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+                self.assertNotIn("GH_TOKEN", call.kwargs["env"])
+                self.assertEqual(call.args[0][0], str(Path(sys.executable).resolve()))
+                self.assertNotIn("-", call.args[0])
+            commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands[1][-2:], ["features", "list"])
+        self.assertEqual(commands[-1][-2:], ["login", "status"])
+        for index, mode in ((2, "read-only"), (3, "workspace-write")):
+            self.assertEqual(commands[index][-1], "--help")
+            self.assertIn(mode, commands[index])
+            self.assertEqual("resume" in commands[index], index == 3)
+            self.assertEqual(commands[index].count("--disable"), commands[1].count("--disable"))
+
+    def test_preflight_fails_closed_without_leaking_private_output(self):
+        ok = subprocess.CompletedProcess([], 0, b"codex-cli 0.179.0")
+        bad = subprocess.CompletedProcess([], 2, b"private", b"private")
+        for index, stage in enumerate(("version", "feature flags", "exec", "exec resume", "login")):
+            with self.subTest(stage=stage), patch("batchrelay.codex.subprocess.run",
+                                                  side_effect=[ok] * index + [bad]):
+                with self.assertRaisesRegex(RuntimeError, f"^Codex {stage} check failed$"):
+                    self.client.probe()
+        for issue in (subprocess.CompletedProcess([], 0, b"private"),
+                      subprocess.TimeoutExpired("private", 25), OSError("private")):
+            with patch("batchrelay.codex.subprocess.run", side_effect=[issue]):
+                with self.assertRaises(RuntimeError) as error:
+                    self.client.probe()
+                self.assertNotIn("private", str(error.exception))
 
     def test_new_and_resumed_commands(self):
         fresh = self.client._command(self.root, False, None)

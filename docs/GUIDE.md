@@ -89,6 +89,27 @@ In one Windows run the workers overlapped for 1.96 s, yet elapsed time rose from
 | Merge / 合并 | The account must be able to merge under branch rules. Any required GitHub approvals still apply. Keep the feature branch through handover. / 账号须能按分支规则合并，所需 GitHub 审批仍然有效。交接完成前保留功能分支。 |
 | CI / 持续集成 | Use a workflow such as `.github/workflows/ci.yml` that runs on `push` to `main` and on `pull_request`. Verify the latest main run and its jobs succeeded. / 确认工作流覆盖主线推送和拉取请求，并且当前主线运行和各项作业均已成功。 |
 
+<a id="codex-cli"></a>
+### Choose the Codex CLI · 选择 Codex CLI
+
+By default, BatchRelay looks for `codex.exe` on Windows and `codex` elsewhere. If you have multiple installations, set `BATCHRELAY_CODEX` in the coordinator shell to the absolute path of a trusted native executable outside your checkouts. This example uses the Windows standalone installer's user directory.
+
+Windows 默认查找 `codex.exe`，其他系统查找 `codex`。安装多个版本时，在调度器所在的终端中设置 `BATCHRELAY_CODEX`，指向项目副本之外、来源可信的原生程序绝对路径。下例采用 Windows 独立安装程序的用户目录。
+
+```powershell
+$env:BATCHRELAY_CODEX = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe'
+& $env:BATCHRELAY_CODEX --version
+& $env:BATCHRELAY_CODEX login status
+```
+
+Each invocation resolves the path once. A broken pin or a `.cmd` or `.bat` wrapper stops execution. To return to automatic lookup, use `Remove-Item Env:BATCHRELAY_CODEX`. A launcher pointing to an updated installation can change between invocations. For a fixed release, use the versioned binary and check `codex_version` again after upgrades.
+
+每次启动时解析一次路径。路径失效或指向 `.cmd`、`.bat` 包装脚本时，调度器会停止。执行 `Remove-Item Env:BATCHRELAY_CODEX` 可恢复自动查找。安装程序的入口可能在两次运行之间切换版本。需要锁定版本时，请指定版本目录内的程序，升级后重新核对 `codex_version`。
+
+`doctor` checks the installed version, feature flags, `exec` and `exec resume` argument parsing and login without sending a prompt. It also verifies that the sandbox can write to its temporary directory and cannot create a file in the checkout. Before its first development batch, `run` or `recover` repeats the local CLI checks. A delivery-only recovery skips the login probe. After a CLI upgrade, use the optional [live trial](#trial) to exercise actual model turns. This consumes quota.
+
+`doctor` 检查版本、功能开关、`exec` 和 `exec resume` 参数解析及登录状态，不发送提示词。它还验证沙箱可以写入临时目录，且无法在项目副本中新建文件。`run` 和 `recover` 会在首次进入开发阶段前重新检查本地 CLI。仅恢复交付时跳过登录探测。升级后可选用[真实试跑](#trial)验证模型调用，这会消耗额度。
+
 ### Pin a reviewed revision · 固定已核对的版本
 
 For a **new** repository using `main` and an unused batch number 1, enter `owner/repo` when prompted. This reads the remote branch and writes a persistent local copy of the example. Check the 40-character `revision` against the commit you reviewed. Use the source root for every command.
