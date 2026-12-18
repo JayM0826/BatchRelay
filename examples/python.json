@@ -1,0 +1,19 @@
+{
+  "repo": "example-owner/example-python-project",
+  "branch": "main",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "first": 1,
+  "adapter": "generic",
+  "tasks": [
+    {
+      "goal": "Add a normalize_title function that trims and collapses whitespace. Test empty input, tabs and repeated spaces.",
+      "allowed": ["titles.py", "tests/test_titles.py"]
+    },
+    {
+      "goal": "Add a unique_titles function that normalizes titles, skips blank results and preserves the first occurrence of each title. Test duplicates and ordering.",
+      "allowed": ["titles.py", "tests/test_unique_titles.py"]
+    }
+  ],
+  "tests": [["python", "-B", "-m", "unittest", "discover", "-s", "tests"]],
+  "workflows": ["ci.yml"]
+}
