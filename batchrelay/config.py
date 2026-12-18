@@ -18,7 +18,15 @@ def paths(values):
                 "Unsafe allowed path")
 
 
+def min_turns(task, *, paos=False):
+    count = len(task.get("modules", ()))
+    return (count + 2 + int(paos)) if count else 3
+
+
 def parse(path: Path):
+    from .graph import validate_task
+    from .resources import policy
+
     path = path.resolve(strict=True)
     require(not any((p / ".git").exists() for p in path.parents),
             "Keep trusted plans outside all Git checkouts")
@@ -26,20 +34,37 @@ def parse(path: Path):
     require(len(raw) <= 100000, "Plan too large")
     p = json.loads(raw.decode("utf-8-sig"))
     fields = {"repo", "branch", "revision", "first", "tasks", "tests", "workflows", "minutes",
-              "adapter", "known_prs", "test_seconds", "ci_minutes", "turn_minutes", "feature_ci"}
+              "adapter", "known_prs", "test_seconds", "ci_minutes", "turn_minutes", "feature_ci",
+              "pool", "context"}
     require(isinstance(p, dict) and not p.keys() - fields, "Unsupported plan fields")
     require(re.fullmatch("[0-9a-f]{40}", p["revision"]), "Pin the starting main SHA")
     require(type(p["first"]) is int and 1 <= p["first"] <= 999999, "Invalid batch number")
     require(type(p["tasks"]) is list and 1 <= len(p["tasks"]) <= 8, "Authorize 1 to 8 batches")
     for task in p["tasks"]:
-        require(set(task) == {"goal", "allowed"} and type(task["goal"]) is str
+        require(isinstance(task, dict) and {"goal", "allowed"} <= task.keys()
+                and not task.keys() - {"goal", "allowed", "modules", "context"}
+                and type(task["goal"]) is str
                 and 1 <= len(task["goal"].strip()) <= 3000, "Need one bounded goal per batch")
         paths(task["allowed"])
+        validate_task(task, paos=p.get("adapter") == "paos")
+    for record in [p, *p["tasks"]]:
+        require(type(record.get("context", "")) is str and len(record.get("context", "")) <= 8000,
+                "Context must be text up to 8000 characters")
+    if "pool" in p or any("modules" in task for task in p["tasks"]):
+        p["pool"] = policy(p.get("pool", {}))
+        for task in p["tasks"]:
+            minimum = min_turns(task, paos=p.get("adapter") == "paos")
+            require(p["pool"]["max_turns"] >= minimum, "Insufficient budget for development and review")
     adapter = p.setdefault("adapter", "generic")
     require(adapter in ("generic", "paos"), "Unknown adapter")
     require(type(p.setdefault("feature_ci", False)) is bool, "Invalid feature CI flag")
     if adapter == "paos":
+        from .paos import CHECKPOINTS
+
         require((p["repo"], p["branch"]) == ("JayM0826/PAOS", "main"), "Wrong PAOS remote")
+        for task in p["tasks"]:
+            require(all(name in task["allowed"] for name in CHECKPOINTS),
+                    "Each PAOS task must explicitly allow all three checkpoint files")
     require(type(p["workflows"]) is list and p["workflows"]
             and all(re.fullmatch(r"[\w.-]+\.ya?ml", w) for w in p["workflows"]),
             "Required Actions workflow filenames missing")

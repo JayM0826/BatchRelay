@@ -8,22 +8,42 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import paos
 from .checks import run_test
 from .codex import Codex
-from .config import parse, require
+from .config import min_turns, parse, require
 from .engine import Engine
 from .github import GitHub
+from .graph import schedule, waves
 from .state import Journal, home, lock
+
+
+def _preview(plan):
+    """Project only IDs and scheduling decisions, never the underlying task text."""
+    batches = []
+    for n, task in enumerate(plan["tasks"], plan["first"]):
+        modules = task.get("modules", [])
+        deps = schedule(modules) if modules else {}
+        batches.append({
+            "batch": n,
+            "dependencies": deps,
+            "waves": waves(deps),
+            "weights": {m["id"]: m.get("weight", 1) for m in modules},
+            "min_turns": min_turns(task, paos=plan["adapter"] == "paos"),
+        })
+    return {"launched": False, "pool": plan.get("pool"), "batches": batches}
 
 
 def cli(argv=None):
     parser = argparse.ArgumentParser(prog="batchrelay")
-    parser.add_argument("command", choices=["doctor", "status", "run", "recover", "stop", "clear-stop"])
+    parser.add_argument("command", choices=["plan", "doctor", "status", "run", "recover",
+                                             "stop", "clear-stop"])
     parser.add_argument("profile", type=Path, help="Absolute or relative trusted plan outside Git")
     parser.add_argument("--through", type=int, help="Last authorized batch, inclusive")
     args = parser.parse_args(argv)
     plan = parse(args.profile)
+    if args.command == "plan":
+        print(json.dumps(_preview(plan), indent=2))
+        return
     repo, first = plan["repo"], plan["first"]
     api = GitHub(repo, plan["branch"], plan["known_prs"])
     root = home() / "runs" / repo.lower()
@@ -55,13 +75,13 @@ def cli(argv=None):
             base = plan["revision"]
             require(not stop.exists(), "Stop requested")
             require(not (root / str(first)).exists(), "First batch already claimed")
-            checkout, brief, flows = engine.prepare(Path(tmp) / "src", first, base)
+            checkout, _, flows = engine.prepare(Path(tmp) / "src", first, base)
             run_test(exe, checkout.path, ["python", "-I", "-B", "-c", "print(1)"],
                      lambda: None, 60)
             checkout.assert_clean(base)
             print(json.dumps({"repository": repo, "sha": base, "intake": "verified",
                               "ci": flows, "batch": first, "count": len(plan["tasks"]),
-                              "test_groups": len(plan["tests"]) + (len(paos.TESTS) if brief else 0),
+                              "test_groups": len(engine.commands(first)),
                               "sandbox_probe": "passed", "launched": False}))
     else:
         require(args.through is not None, "Pass --through with the last authorized batch")
