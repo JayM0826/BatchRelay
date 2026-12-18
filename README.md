@@ -66,7 +66,7 @@ Start with a controlled private repository. Read the [operator guide](docs/GUIDE
 - **GitHub.com.** Enable Issues, Actions and merge commits. Configure noninteractive Git authentication scoped to this repo with Contents, Issues and Pull requests read/write and Actions read. The account must be allowed to merge. An AI review report does not satisfy a separate GitHub approval rule.
 - **Plan.** Replace the example placeholders in a durable external JSON file. Pin the repository, branch, full 40-character starting SHA, batch numbers, goals, paths, test arguments, workflow filenames and deadlines. End directory scopes with `/`. Goals appear in GitHub issues. Keep secrets out of plans and reports.
 
-For a reviewed plan starting at batch 1, check the schedule and run a live preflight.
+When multiple CLIs are installed, [select a trusted executable](docs/GUIDE.md#codex-cli) with `BATCHRELAY_CODEX`. For a reviewed plan starting at batch 1, check the schedule and run a live preflight.
 
 ```powershell
 $plan = 'C:\RelayPlans\project.json'
@@ -74,7 +74,7 @@ python -B -m batchrelay plan $plan
 python -B -m batchrelay doctor $plan
 ```
 
-`doctor` contacts GitHub, checks login, the pinned branch, open work and CI, then probes cloning and the sandbox. It assigns no work and cannot confirm write access or future CI.
+Check `codex_version` in the `doctor` output. It checks login and CLI options, verifies the pinned branch, open work and CI on GitHub, then tests cloning, temporary writes and checkout write denial. It assigns no work and cannot confirm GitHub write access or future CI.
 
 **The next command authorizes delivery through batch 1.** It consumes Codex quota and can create an issue, push a branch, open a PR and merge it. Keep the foreground process and machine awake. No daemon or scheduled task is installed.
 

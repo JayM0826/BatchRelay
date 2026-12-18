@@ -3,18 +3,39 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from .checks import run_test
-from .codex import Codex
+from .codex import Codex, resolve_codex
 from .config import min_turns, parse, require
 from .engine import Engine
 from .github import GitHub
 from .graph import schedule, waves
 from .state import Journal, home, lock
+
+
+_SANDBOX_PROBE = """
+import os
+from pathlib import Path
+import tempfile
+from uuid import uuid4
+
+scratch = Path(os.environ['TEMP']).resolve()
+if scratch.is_relative_to(Path.cwd().resolve()):
+    raise RuntimeError('Shared checkout scratch')
+with tempfile.TemporaryFile(dir=scratch) as probe:
+    probe.write(b'test')
+    probe.flush()
+try:
+    with Path('batchrelay-' + uuid4().hex).open('xb'):
+        pass
+except PermissionError:
+    pass
+else:
+    raise RuntimeError('Writable checkout')
+"""
 
 
 def _preview(plan):
@@ -64,28 +85,27 @@ def cli(argv=None):
             stop.unlink(missing_ok=True)
         print("Stop cleared. No work launched.")
         return
-    exe = shutil.which("codex")
-    require(exe and shutil.which("git") and shutil.which("curl"), "Need native Codex, Git and curl")
-    exe = str(Path(exe).resolve())
-    engine = Engine(plan, root, api, Codex(exe), exe)
+    exe = resolve_codex()
+    require(shutil.which("git") and shutil.which("curl"), "Need Git and curl")
+    agent = Codex(exe)
+    engine = Engine(plan, root, api, agent, exe)
     if args.command == "doctor":
         with lock(root), tempfile.TemporaryDirectory(dir=root) as tmp:
-            result = subprocess.run([exe, "login", "status"], capture_output=True, timeout=25)
-            require(result.returncode == 0, "Codex login unavailable")
+            version = agent.probe()
             base = plan["revision"]
             require(not stop.exists(), "Stop requested")
             require(not (root / str(first)).exists(), "First batch already claimed")
             checkout, _, flows = engine.prepare(Path(tmp) / "src", first, base)
-            run_test(exe, checkout.path, ["python", "-I", "-B", "-c", "print(1)"],
+            run_test(exe, checkout.path, ["python", "-I", "-B", "-c", _SANDBOX_PROBE],
                      lambda: None, 60)
             checkout.assert_clean(base)
             print(json.dumps({"repository": repo, "sha": base, "intake": "verified",
                               "ci": flows, "batch": first, "count": len(plan["tasks"]),
                               "test_groups": len(engine.commands(first)),
-                              "sandbox_probe": "passed", "launched": False}))
+                              "codex_version": version, "sandbox_probe": "passed", "launched": False}))
     else:
         require(args.through is not None, "Pass --through with the last authorized batch")
-        engine.run(args.through, recover=args.command == "recover")
+        engine.run(args.through, recover=args.command == "recover", preflight=agent.probe)
 
 
 def main():

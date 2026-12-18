@@ -66,7 +66,7 @@ labels  ─┘
 - **GitHub.com。** 开启 Issues、Actions 和合并提交。为 Git 配置仅授权目标仓库的非交互凭据，授予代码、议题和拉取请求读写权限，以及 Actions 读取权限。执行账号须有合并权限。AI 审核记录不能替代分支规则要求的独立 GitHub 批准。
 - **计划。** 在工作区外的固定位置保存正式 JSON 计划，替换示例占位值。明确仓库、分支、完整的 40 位起始提交 SHA、批次号、目标、可写路径、测试参数、工作流文件名和截止时间。目录授权以 `/` 结尾。目标会写入 GitHub 议题，计划和报告中都不要放入秘密信息。
 
-以下示例假设正式计划从第 1 批开始。先预览调度结果，再联网预检。
+如果安装了多个 CLI，可用 `BATCHRELAY_CODEX` [指定可信的可执行文件](docs/GUIDE.md#codex-cli)。以下示例假设正式计划从第 1 批开始。先预览调度结果，再联网预检。
 
 ```powershell
 $plan = 'C:\RelayPlans\project.json'
@@ -74,7 +74,7 @@ python -B -m batchrelay plan $plan
 python -B -m batchrelay doctor $plan
 ```
 
-`doctor` 会连接 GitHub，检查登录、目标分支、在途工作和 CI，并试运行克隆与沙箱。预检不会分派开发任务，无法确认写权限或后续 CI 结果。
+请核对 `doctor` 输出的 `codex_version`。`doctor` 会检查登录和 CLI 参数，到 GitHub 核对目标分支、在途工作和 CI，再验证克隆、临时目录可写及项目副本拒绝写入。预检不会分派开发任务，无法确认 GitHub 写权限或后续 CI 结果。
 
 **下一条命令授权交付到第 1 批结束。** 它会消耗 Codex 额度，可能创建议题、推送分支、发起 PR 并合并。运行期间请保持前台进程和机器在线。程序不会安装常驻服务或定时任务。
 

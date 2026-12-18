@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -13,6 +14,31 @@ import threading
 import time
 from typing import Callable
 from uuid import UUID
+
+
+def _native(path: str) -> Path:
+    candidate = Path(path)
+    if not candidate.is_absolute() or candidate.suffix.lower() in (".bat", ".cmd"):
+        raise RuntimeError("Expected an absolute path to the native Codex CLI")
+    try:
+        binary = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise RuntimeError("Native Codex CLI unavailable") from None
+    if (not binary.is_file() or not os.access(binary, os.X_OK)
+            or binary.suffix.lower() in (".bat", ".cmd")
+            or (os.name == "nt" and binary.suffix.lower() != ".exe")):
+        raise RuntimeError("Expected an executable native Codex CLI")
+    return binary
+
+
+def resolve_codex() -> str:
+    """Select once per coordinator. A broken operator pin must never fall back."""
+    if "BATCHRELAY_CODEX" in os.environ:
+        return str(_native(os.environ["BATCHRELAY_CODEX"]))
+    path = shutil.which("codex.exe" if os.name == "nt" else "codex")
+    if not path:
+        raise RuntimeError("Native Codex CLI unavailable, set BATCHRELAY_CODEX")
+    return str(_native(path))
 
 
 def _environment() -> dict[str, str]:
@@ -105,24 +131,52 @@ class _Turn:
         return self.thread, self.answer
 
 
+_DISABLED = [arg for feature in ("apps", "plugins", "computer_use", "hooks",
+                                 "multi_agent", "multi_agent_v2")
+             for arg in ("--disable", feature)]
+
+
 class Codex:
     def __init__(self, executable: str):
         self.executable = executable
 
+    def probe(self) -> str:
+        """Exercise local parsers and login without starting a model turn."""
+        def inspect(args, label):
+            try:
+                result = subprocess.run(args, cwd=cwd, env=_environment(), timeout=25,
+                                        stdin=subprocess.DEVNULL, capture_output=True)
+            except (OSError, subprocess.TimeoutExpired):
+                raise RuntimeError(f"Codex {label} check failed") from None
+            if result.returncode:
+                raise RuntimeError(f"Codex {label} check failed")
+            return result.stdout
+
+        with tempfile.TemporaryDirectory(prefix="batchrelay-cli-") as folder:
+            cwd = Path(folder).resolve()
+            exe = str(_native(self.executable))
+            raw = inspect([exe, "--version"], "version").strip()
+            match = re.fullmatch(rb"codex-cli ([0-9][0-9A-Za-z.+-]{0,79})", raw)
+            if not match:
+                raise RuntimeError("Unexpected Codex version response")
+            # --help alone accepts unknown feature names.
+            inspect([exe, "--no-daemon", *_DISABLED, "features", "list"], "feature flags")
+            for label, tid in (("exec", None), ("exec resume", str(UUID(int=1)))):
+                command = self._command(cwd, tid is not None, tid)
+                inspect([*command[:-1], "--help"], label)
+            inspect([exe, "login", "status"], "login")
+            return match[1].decode("ascii")
+
     def _command(self, cwd, writable, thread_id, scratch=None):
-        executable = shutil.which(self.executable)
-        if not executable:
-            raise RuntimeError("Codex executable unavailable, use the native CLI")
-        binary = Path(executable).resolve()
-        if binary.suffix.lower() in (".bat", ".cmd") or binary.is_relative_to(cwd.resolve()):
+        binary = _native(self.executable)
+        if binary.is_relative_to(cwd.resolve()):
             raise RuntimeError("Codex must be a native CLI installed outside the checkout")
         if (cwd / ".codex" / "config.toml").exists():
             raise RuntimeError("Refusing checkout-supplied Codex configuration")
         mode = "workspace-write" if writable else "read-only"
         args = [str(binary), "--no-daemon", "-a", "never", "exec",
                 "--ignore-user-config", "--json", "-C", str(cwd.resolve()), "--sandbox", mode]
-        for feature in ("apps", "plugins", "computer_use", "hooks", "multi_agent", "multi_agent_v2"):
-            args.extend(["--disable", feature])
+        args.extend(_DISABLED)
         if thread_id is not None:
             _check_id(thread_id)
             args.append("resume")

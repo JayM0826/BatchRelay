@@ -10,7 +10,6 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
-import shutil
 import statistics
 import subprocess
 import sys
@@ -21,7 +20,7 @@ import traceback
 import uuid
 
 from batchrelay.checks import env, run_test
-from batchrelay.codex import Codex
+from batchrelay.codex import Codex, resolve_codex
 from batchrelay.config import parse, require
 from batchrelay.engine import Engine
 from batchrelay.resources import policy as pool_policy
@@ -282,9 +281,13 @@ def main():
     except RuntimeError as exc:
         parser.error(str(exc))
     args.host_limits = {k: applied[k] for k in fields}
-    exe = shutil.which("codex") if args.live else None
-    if args.live and not exe:
-        parser.error("Native Codex CLI required for --live")
+    exe = version = None
+    if args.live:
+        try:
+            exe = resolve_codex()
+            version = Codex(exe).probe()
+        except RuntimeError as exc:
+            parser.error(str(exc))
     runs = []
     with tempfile.TemporaryDirectory(prefix="relay-trial-") as folder:
         root = Path(folder).resolve()
@@ -298,6 +301,8 @@ def main():
               "modules": count, "worker_delay_s": None if args.live else args.delay,
               "host_limits": args.host_limits,
               "runs": runs, "summary": summary(runs, limits)}
+    if args.live:
+        report["codex_version"] = version
     output = json.dumps(report, indent=2)
     print(output)
     if args.output:

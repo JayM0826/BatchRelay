@@ -436,7 +436,7 @@ class Engine:
         self.api.close(d["issue"])
         j.mark("complete", halt=None)
 
-    def run(self, through, recover=False):
+    def run(self, through, recover=False, *, preflight=None):
         p = self.p
         first = p["first"]
         require(first <= through < first + len(p["tasks"]), "Outside configured range")
@@ -456,6 +456,12 @@ class Engine:
                             "claimed", "verified", "reported", "pr_open", "merging", "merged", "handover"),
                             "Existing claim. No blind retry of prior work")
                 j.check()
+                # Recovery can finish a delivery and then enter a fresh batch.
+                # Probe before the first claim or retry, without touching its journal.
+                if preflight is not None and (not d or d["phase"] in ("claimed", "verified", "reported")):
+                    preflight()
+                    preflight = None
+                    j.check()
                 try:
                     if d and d["phase"] == "reported":
                         self.retry_draft(j, p["tasks"][n-first])
