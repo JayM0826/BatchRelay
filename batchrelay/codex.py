@@ -1,6 +1,7 @@
 """A single bounded Codex CLI turn. Keep all raw agent output private."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,22 @@ import threading
 import time
 from typing import Callable
 from uuid import UUID
+
+
+_COUNTERS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+_usage_sink: ContextVar[Callable[[dict[str, int]], None] | None] = ContextVar(
+    "codex_usage_sink", default=None
+)
+
+
+@contextmanager
+def capture_usage(callback: Callable[[dict[str, int]], None]):
+    """Observe only reported counters from successful turns in this caller's context."""
+    token = _usage_sink.set(callback)
+    try:
+        yield
+    finally:
+        _usage_sink.reset(token)
 
 
 def _native(path: str) -> Path:
@@ -93,6 +110,7 @@ class _Turn:
         self.on_thread = on_thread
         self.thread = self.answer = None
         self.started = self.done = False
+        self.usage = {}
 
     def event(self, line: bytes):
         try:
@@ -115,6 +133,10 @@ class _Turn:
             self.started = True
         elif kind == "turn.completed" and self.started and self.answer:
             self.done = True
+            usage = data.get("usage")
+            if isinstance(usage, dict):
+                self.usage = {key: usage[key] for key in _COUNTERS
+                              if type(usage.get(key)) is int and usage[key] >= 0}
         elif kind.startswith("item.") and self.started and isinstance(data.get("item"), dict):
             item = data["item"]
             if (kind == "item.completed" and item.get("type") == "agent_message"
@@ -128,6 +150,15 @@ class _Turn:
     def finish(self, returncode: int) -> tuple[str, str]:
         if returncode or not self.done:
             raise RuntimeError(f"Codex turn did not finish cleanly (exit {returncode})")
+        # Finish on the caller thread after validating the entire JSONL stream.
+        callback = _usage_sink.get()
+        usage, self.usage = self.usage, {}
+        if usage and callback is not None:
+            try:
+                callback(usage)
+            except Exception:
+                # Optional telemetry must not change delivery or expose callback errors.
+                pass
         return self.thread, self.answer
 
 

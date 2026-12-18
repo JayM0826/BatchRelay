@@ -4,12 +4,17 @@ Run from the source root with python -B -m benchmarks.trial --agents 1,2 --modul
 Scripted workers and reviewer are the default. Both modes use a local bare origin
 and simulate remote CI. --live uses the installed Codex CLI and its test sandbox,
 consumes real turns and requires an existing login.
+Use --report-dir NEW_ABSOLUTE_DIR to keep the coordinator's reports for every
+sample and pool size. No module checkout or private journal is exported.
 """
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -19,16 +24,19 @@ import time
 import traceback
 import uuid
 
+from batchrelay.analysis import concurrency_metrics
 from batchrelay.checks import env, run_test
 from batchrelay.codex import Codex, resolve_codex
 from batchrelay.config import parse, require
 from batchrelay.engine import Engine
+from batchrelay.metrics import public_version
 from batchrelay.resources import policy as pool_policy
 from batchrelay.state import Journal
 
 
 TEST = ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]
 CONTEXT = "Use pure Python 3.11. Only int inputs are in scope. No dependencies."
+REPORTS = ("events.jsonl", "metrics.json", "timeline.json", "report.html")
 
 
 def seed(root, count):
@@ -171,24 +179,14 @@ class MeasuredAgent:
                 with self.lock:
                     self.workers.append((start, time.perf_counter(), cwd, name))
 
-    def metrics(self):
-        events = sorted((t, delta) for begin, end, _, _ in self.workers
-                        for t, delta in ((begin, 1), (end, -1)))
-        peak = active = 0
-        previous = overlap = 0.0
-        for t, delta in events:
-            if active >= 2:
-                overlap += t - previous
-            active += delta
-            peak = max(active, peak)
-            previous = t
+    def metrics(self, limit=None):
+        intervals = [(a, b, name) for a, b, _, name in self.workers]
+        result = concurrency_metrics(intervals, limit if limit is not None else max(1, len(intervals)))
         roots = {w[2] for w in self.workers}
-        return {"peak_workers": peak, "overlap_s": round(overlap, 4),
-                "worker_window_s": round(events[-1][0] - events[0][0], 4) if events else 0,
+        return {**result,
                 "workspaces": len(roots),
                 "separate_from_integrator": roots.isdisjoint(self.readonly),
                 "shared_context_workers": len(self.shared),
-                "worker_s": {name: round(b - a, 4) for a, b, _, name in sorted(self.workers)},
                 "sessions": len(self.sessions)}
 
 
@@ -200,6 +198,8 @@ def trial(root, fixture, limit, args, exe):
     engine = LocalEngine(plan, root, LocalAPI(base), agent, exe,
                          test=run_test if args.live else fixture_test)
     engine.url = str(origin)
+    engine.trial_mode = "live" if args.live else "scripted"
+    engine.codex_version = getattr(args, "codex_version", None)
     error = site = None
     start = time.perf_counter()
     try:
@@ -222,14 +222,14 @@ def trial(root, fixture, limit, args, exe):
     history = data.get("history", [])
     for (phase, begin), (_, end) in zip(history, history[1:]):
         phases[phase] += end - begin
-    metrics = agent.metrics()
+    metrics = agent.metrics(limit)
     success = (not error and data.get("phase") == "complete" and
                metrics["peak_workers"] <= limit and metrics["sessions"] == len(modules) + 2 and
                metrics["separate_from_integrator"] and
                metrics["shared_context_workers"] == len(modules) and
                metrics["workspaces"] == len(modules) == len(agent.workers) and
                set(metrics["worker_s"]) == {m["id"] for m in modules})
-    return {"agents": limit, "elapsed_s": round(elapsed, 4), **metrics,
+    return {"mode": engine.trial_mode, "agents": limit, "elapsed_s": round(elapsed, 4), **metrics,
             "changed_files": len(data.get("paths", [])), "test_groups": data.get("passed", 0),
             "phase_s": {k: round(v, 4) for k, v in phases.items()},
             "final_phase": data.get("phase"), "ok": success, "error": error,
@@ -243,11 +243,44 @@ def summary(runs, limits):
         times = [r["elapsed_s"] for r in group if r["ok"]]
         result[n] = {"completed": len(times), "attempted": len(group),
                      "median_s": statistics.median(times) if times else None}
+        for field in ("peak_workers", "avg_workers", "agent_s", "overlap_s", "overlap_ratio", "utilization"):
+            values = [r[field] for r in group if r["ok"] and r.get(field) is not None]
+            result[n]["median_" + field] = statistics.median(values) if values else None
     baseline = result.get(1, {}).get("median_s")
-    for row in result.values():
-        row["speedup_vs_1"] = round(baseline / row["median_s"], 3) if (
-            baseline and row["median_s"]) else None
+    for n, row in result.items():
+        speedup = baseline / row["median_s"] if baseline and row["median_s"] else None
+        row["speedup_vs_1"] = round(speedup, 3) if speedup is not None else None
+        row["parallel_efficiency"] = round(speedup / n, 6) if speedup is not None else None
     return result
+
+
+def _plain(path, directory):
+    info = path.lstat()
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    valid = (stat.S_ISDIR(info.st_mode) if directory else
+             stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    require(valid and not reparse, "Unsafe benchmark report entry")
+    return info
+
+
+def export_reports(root, destination, key):
+    """Publish one complete sample. Only coordinator-owned files are eligible."""
+    require(re.fullmatch(r"(?:scripted|live)-sample-[0-9]{3}-pool-[1-8]", key),
+            "Invalid sample key")
+    source = root / "metrics" / "batch-001"
+    for folder in (root, source.parent, source, destination):
+        _plain(folder, True)
+    with tempfile.TemporaryDirectory(dir=destination) as scratch:
+        staging = Path(scratch) / key
+        staging.mkdir(mode=0o700)
+        for filename in REPORTS:
+            path = source / filename
+            entry = _plain(path, False)
+            with path.open("rb") as src, (staging / filename).open("xb") as dst:
+                require(os.path.samestat(entry, os.fstat(src.fileno())), "Report changed")
+                shutil.copyfileobj(src, dst)
+        require(not os.path.lexists(destination / key), "Sample already exists")
+        staging.rename(destination / key)
 
 
 def main():
@@ -261,6 +294,8 @@ def main():
     parser.add_argument("--memory-per-weight-mib", type=int, help="Live MiB per worker")
     parser.add_argument("--reserve-memory-mib", type=int, help="Live reserve in MiB")
     parser.add_argument("--output", type=Path, help="New JSON report path")
+    parser.add_argument("--report-dir", type=Path, metavar="NEW_ABSOLUTE_DIR",
+                        help="Save each trial's coordinator reports in a new directory")
     args = parser.parse_args()
     if not re.fullmatch("[1-8](,[1-8])*", args.agents) or not 0 <= args.delay <= 60:
         parser.error("Expected comma-separated pool sizes 1..8 and a delay in [0,60]")
@@ -281,13 +316,23 @@ def main():
     except RuntimeError as exc:
         parser.error(str(exc))
     args.host_limits = {k: applied[k] for k in fields}
+    if args.report_dir:
+        if not args.report_dir.is_absolute() or ".." in args.report_dir.parts:
+            parser.error("--report-dir must be a new absolute directory")
+        if args.output and args.output.resolve() == args.report_dir.resolve():
+            parser.error("Choose distinct output and report directory paths")
+        try:
+            args.report_dir.mkdir(mode=0o700, parents=True)
+        except OSError:
+            parser.error("--report-dir must be a new writable directory")
     exe = version = None
     if args.live:
         try:
             exe = resolve_codex()
-            version = Codex(exe).probe()
+            version = public_version(Codex(exe).probe())
         except RuntimeError as exc:
             parser.error(str(exc))
+    args.codex_version = version
     runs = []
     with tempfile.TemporaryDirectory(prefix="relay-trial-") as folder:
         root = Path(folder).resolve()
@@ -296,7 +341,19 @@ def main():
             order = limits if i % 2 == 0 else reversed(limits)
             for n in order:
                 print(f"Trial {i + 1}, pool={n}, modules={count}", flush=True)
-                runs.append(trial(root / f"{i}-{n}", fixture, n, args, exe))
+                current = root / f"{i}-{n}"
+                run = trial(current, fixture, n, args, exe)
+                run["sample"] = i + 1
+                if args.report_dir:
+                    key = f"{run['mode']}-sample-{i + 1:03d}-pool-{n}"
+                    try:
+                        export_reports(current, args.report_dir, key)
+                    except (OSError, RuntimeError):
+                        run["report_saved"] = False
+                        print(f"Could not export reports for {key}", file=sys.stderr)
+                    else:
+                        run.update(report_key=key, report_saved=True)
+                runs.append(run)
     report = {"mode": "live" if args.live else "scripted", "base": fixture[1],
               "modules": count, "worker_delay_s": None if args.live else args.delay,
               "host_limits": args.host_limits,
@@ -308,7 +365,7 @@ def main():
     if args.output:
         with args.output.open("x", encoding="utf-8") as stream:
             stream.write(output + "\n")
-    return 0 if all(r["ok"] for r in runs) else 1
+    return 0 if all(r["ok"] and r.get("report_saved", True) for r in runs) else 1
 
 
 if __name__ == "__main__":
