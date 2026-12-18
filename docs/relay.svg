@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="244" viewBox="0 0 1120 244" role="img" aria-labelledby="title detail">
+  <title id="title">BatchRelay</title>
+  <desc id="detail">A plan splits into independent workspaces. Their changes converge at one review before merge.</desc>
+  <defs>
+    <linearGradient id="base" x2="1" y2=".35">
+      <stop stop-color="#0b1225"/><stop offset="1" stop-color="#142842"/>
+    </linearGradient>
+    <linearGradient id="branch" x2="1" y2=".1">
+      <stop stop-color="#a397ff"/><stop offset=".6" stop-color="#61d5ff"/><stop offset="1" stop-color="#5ef6bc"/>
+    </linearGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#9bbaf9" opacity=".18"/>
+    </pattern>
+    <g id="node" stroke="#69cdff" stroke-width="2">
+      <rect x="-17" y="-13" width="34" height="26" rx="6" fill="#132c4c"/>
+      <path d="M-10-4l5 4-5 4M1 4h8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </defs>
+  <rect width="1120" height="244" rx="20" fill="url(#base)"/>
+  <rect width="1120" height="244" rx="20" fill="url(#dots)"/>
+  <g fill="none" stroke="url(#branch)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M55 102h17c18 0 16-29 35-29h23M55 102h75M55 102h17c18 0 16 29 35 29h23"/>
+  </g>
+  <path d="M121 64l11 9-11 9m0 11 11 9-11 9m0 11 11 9-11 9" fill="none" stroke="#62eccf" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="156" y="120" fill="#f7fbff" font-size="56" font-weight="700" letter-spacing="-2">BatchRelay</text>
+    <text x="54" y="180" fill="#bcc7e6" font-size="19" font-weight="600" letter-spacing="2">CODEX  ×  GITHUB</text>
+    <path d="M480 48v148" stroke="#627b9b" opacity=".48"/>
+    <g stroke-width="3" fill="none" stroke-linecap="round" stroke="url(#branch)">
+      <path d="M552 106h55c31 0 24-54 56-54h72c29 0 24 54 56 54h62M552 106h301m-301 0h55c31 0 24 54 56 54h72c29 0 24-54 56-54h62"/>
+    </g>
+    <path d="M854 106h142" stroke="#68e4cf" stroke-width="3"/>
+    <circle cx="555" cy="106" r="12" fill="#182644" stroke="#a397ff" stroke-width="4"/>
+    <use href="#node" x="699" y="52"/><use href="#node" x="699" y="106"/><use href="#node" x="699" y="160"/>
+    <circle cx="854" cy="106" r="21" fill="#102c45" stroke="#6de4da" stroke-width="3"/>
+    <path d="M844 106l7 7 13-15" fill="none" stroke="#6de4da" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="1000" cy="106" r="13" fill="#5ef6bc"/>
+    <circle cx="1000" cy="106" r="23" fill="none" stroke="#5ef6bc" opacity=".35" stroke-width="2"/>
+    <g fill="#dbe6fd" font-size="18" text-anchor="middle" font-weight="600">
+      <text x="555" y="210">Plan</text><text x="699" y="210">1–8 workers</text>
+      <text x="854" y="210">Review</text><text x="1000" y="210">Merge</text>
+    </g>
+  </g>
+</svg>
