@@ -96,7 +96,7 @@ class Engine:
         base, branch = d["base"], d["branch"]
         repo.start(branch)
         title = f"[BatchRelay #{n}] " + task["goal"].splitlines()[0][:100]
-        j.mark("opening")
+        j.mark("opening", workspace=repo.path.name)
         self.guard(j)
         issue = self.api.issue(title, f"Base {base}\n\n{task['goal']}\n\n"
                                f"Verify intake and reproduce before editing. One integrator, "
@@ -105,14 +105,7 @@ class Engine:
         self.guard(j)
         require(self.api.ci(base, "push", d["initial_ci"], self.base_branch), "Main CI changed")
         j.check()
-        previous = {}
-        if n > self.p["first"]:
-            prior = Journal(j.root, n - 1).data
-            previous = {k: prior[k] for k in ("issue", "pr", "merged", "paths", "required")}
-        job = json.dumps({"task": task, "batch": n, "repo": self.p["repo"], "base": base,
-                          "previous_verified_handover": previous,
-                          "minutes": self.p["minutes"], "brief": brief},
-                         sort_keys=True, ensure_ascii=False)
+        job = self.assignment(j, task, brief)
         ticket = f"ACK {n} {base} " + hashlib.sha256(job.encode()).hexdigest()
         j.mark("acknowledging")
         reply = self.turn(j, repo, "integrator", "Read-only intake. No tools. Acknowledge the "
@@ -123,11 +116,53 @@ class Engine:
         repo.assert_clean(base)
         j.mark("acknowledged")
         self.guard(j)
+        self.implement(j, repo, task, job)
+
+    def assignment(self, j, task, brief):
+        n, base = j.n, j.data["base"]
+        previous = {}
+        if n > self.p["first"]:
+            prior = Journal(j.root, n - 1).data
+            previous = {k: prior[k] for k in ("issue", "pr", "merged", "paths", "required")}
+        job = json.dumps({"task": task, "batch": n, "repo": self.p["repo"], "base": base,
+                          "previous_verified_handover": previous,
+                          "minutes": self.p["minutes"], "brief": brief},
+                         sort_keys=True, ensure_ascii=False)
+        return job
+
+    def retry_draft(self, j, task):
+        d = j.data
+        require(d["report"]["status"] == "blocked" and not d.get("retried") and
+                set(d["sessions"]) == {"integrator"} and "head" not in d and "pr" not in d,
+                "Only one confirmed blocked draft may be revisited")
+        self.guard(j)
+        base = d["base"]
+        path = j.dir / ("reference-" + uuid.uuid4().hex[:8])
+        reference = self.checkout(path, self.url, self.base_branch)
+        reference.clone(base)
+        brief = paos.brief(path, j.n, base) if self.is_paos else {}
+        name = d.get("workspace", "src")
+        require(name == "src" or (name.startswith("intake-") and name[7:].isalnum()),
+                "Unexpected workspace")
+        repo = self.checkout(j.dir / name, self.url, self.base_branch)
+        repo.reopen(reference, d["branch"], base, task["allowed"])
+        require(self.api.ci(base, "push", d["initial_ci"], self.base_branch), "Main CI changed")
+        self.guard(j)
+        j.mark("revisiting", retried=True, original_report=d["report"])
+        self.implement(j, repo, task, self.assignment(j, task, brief))
+
+    def implement(self, j, repo, task, job):
+        d, n = j.data, j.n
+        base, branch, title, issue = d["base"], d["branch"], d["title"], d["issue"]
         j.mark("developing")
         work = ("Implement the approved task now. Edit only allowed files. Verify the result. "
                 "Do not stage files. If blocked return status blocked. End with ONLY a JSON "
                 'object with four non-empty string fields {"status":"ready","summary":"what changed",'
                 '"evidence":"test results","risks":"remaining limitations"}. No fences.\n')
+        if d.get("retried"):
+            work += ("Resume your existing draft. A private writable TEMP outside Git is now "
+                     "available. Retry the original verification once. Preserve all boundaries "
+                     "and return blocked if any obstacle remains.\n")
         extra = paos.instructions(n, branch) if self.is_paos else ""
         report = structured(self.turn(j, repo, "integrator", work + extra + "\n" + job, True),
                             ("status", "summary", "evidence", "risks"))
@@ -242,11 +277,13 @@ class Engine:
                         print(f"#{n} already complete", flush=True)
                         continue
                     require(recover and d["phase"] in (
-                            "claimed", "verified", "pr_open", "merging", "merged", "handover"),
+                            "claimed", "verified", "reported", "pr_open", "merging", "merged", "handover"),
                             "Existing claim. No blind retry of prior work")
                 j.check()
                 try:
-                    if d and d["phase"] not in ("claimed", "verified"):
+                    if d and d["phase"] == "reported":
+                        self.retry_draft(j, p["tasks"][n-first])
+                    elif d and d["phase"] not in ("claimed", "verified"):
                         repo = self.checkout(j.dir / ("recover-" + uuid.uuid4().hex[:8]),
                                              self.url, self.base_branch)
                         repo.recover(d["branch"], d["head"])

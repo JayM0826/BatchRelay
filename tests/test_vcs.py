@@ -41,6 +41,23 @@ class TestRepo(unittest.TestCase):
         self.work = Path(tmp.name) / "work"
         self.repo = Repo(self.work, str(self.remote), "main")
 
+    def test_draft_recovery(self):
+        r = self.repo
+        r.clone(self.base)
+        r.start("batch/test")
+        (self.work / "draft").write_bytes(b"test")
+        ref = Repo(self.work.parent / "reference", str(self.remote), "main")
+        ref.clone(self.base)
+        def check(allowed):
+            draft = Repo(self.work, str(self.remote), "main")
+            draft.reopen(ref, "batch/test", self.base, allowed)
+        with self.assertRaisesRegex(RuntimeError, "scope"):
+            check(["other"])
+        check(["draft"])
+        git(self.work, "config", "test.modified", "1")
+        with self.assertRaisesRegex(RuntimeError, "configuration"):
+            check(["draft"])
+
     def test_delivery(self):
         r = self.repo
         r.clone(self.base)

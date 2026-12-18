@@ -104,6 +104,21 @@ class Repo:
         self._head = sha
         self.assert_clean(sha)
 
+    def reopen(self, reference, branch: str, base: str, allowed: list[str]) -> None:
+        """Check an uncommitted worker draft against a new trusted clone."""
+        reference.assert_clean(base)
+        _ref(branch)
+        _require(reference.url == self.url and reference.base == self.base and
+                 branch != self.base and reference._config and self._config is None,
+                 "Invalid draft reference")
+        self._config = reference._config
+        self._head = base
+        self.branch = branch
+        for name in self._changes(base):
+            _safe_path(self.path, name)
+            _require(any(name.startswith(a) if a.endswith("/") else name == a for a in allowed),
+                     "Out-of-scope draft")
+
     def recover(self, branch: str, head: str) -> None:
         _sha(head)
         _ref(branch)

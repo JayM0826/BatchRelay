@@ -21,6 +21,10 @@ python -B -m batchrelay status C:\RelayPlans\project.json
 
 The doctor checks login, pinned main, open work, required CI, clone and sandbox startup without issuing an assignment. It cannot prove write access or future CI availability. A run executes in the foreground and exits at its bound. Do not close the process or put the machine to sleep during delivery. No scheduled task or permanent daemon is installed.
 
+## Recovery after a confirmed block
+
+Each writable turn gets a private temporary directory outside Git. If the integrator explicitly returns `blocked` before committing, resolve the environment issue first. A single `recover` may then revisit the draft with the same issue, session, plan, revision and original deadline. It checks the draft against a fresh clone and runs the full tests and independent review before publication. It cannot revive a failed review, unknown launch, altered scope or a second blocked attempt.
+
 ## Operations
 
 - `stop PLAN` sets a durable stop flag. A running child is interrupted at its next checkpoint. An already submitted GitHub call can finish. `clear-stop PLAN` only clears the flag when idle.

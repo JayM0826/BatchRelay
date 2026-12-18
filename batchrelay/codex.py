@@ -1,5 +1,6 @@
 """A single bounded Codex CLI turn. Keep all raw agent output private."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import queue
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -107,7 +109,7 @@ class Codex:
     def __init__(self, executable: str):
         self.executable = executable
 
-    def _command(self, cwd, writable, thread_id):
+    def _command(self, cwd, writable, thread_id, scratch=None):
         executable = shutil.which(self.executable)
         if not executable:
             raise RuntimeError("Codex executable unavailable, use the native CLI")
@@ -130,6 +132,13 @@ class Codex:
                          'sandbox_workspace_write.exclude_tmpdir_env_var=true',
                          'sandbox_workspace_write.exclude_slash_tmp=true'):
             args.extend(["-c", override])
+        if scratch:
+            if not writable or Path(scratch).resolve().is_relative_to(cwd.resolve()):
+                raise RuntimeError("Invalid Codex scratch directory")
+            value = json.dumps(scratch, ensure_ascii=False)
+            args.extend(["-c", f"sandbox_workspace_write.writable_roots=[{value}]"])
+            for key in ("TMP", "TEMP", "TMPDIR"):
+                args.extend(["-c", f"shell_environment_policy.set.{key}={value}"])
         if os.name == "nt":
             # Use Codex's pre-provisioned Windows sandbox with a separate sandbox user.
             args.extend(["-c", 'windows.sandbox="elevated"'])
@@ -148,11 +157,22 @@ class Codex:
                 raise RuntimeError("Codex turn timed out")
 
         check()
-        args = self._command(cwd, writable, thread_id)
+        if writable and Path(tempfile.gettempdir()).resolve().is_relative_to(cwd.resolve()):
+            raise RuntimeError("Scratch directory must be outside the checkout")
+        with (tempfile.TemporaryDirectory(prefix="batchrelay-turn-") if writable
+              else nullcontext()) as folder:
+            scratch = str(Path(folder).resolve()) if folder else None
+            args = self._command(cwd, writable, thread_id, scratch)
+            env = _environment()
+            if scratch:
+                env.update(TMP=scratch, TEMP=scratch, TMPDIR=scratch)
+            return self._execute(args, cwd, env, prompt, thread_id, on_thread, check)
+
+    def _execute(self, args, cwd, env, prompt, thread_id, on_thread, check):
         turn = _Turn(thread_id, on_thread)
         try:
             process = subprocess.Popen(
-                args, cwd=cwd, env=_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except OSError:

@@ -256,6 +256,29 @@ class EngineTests(unittest.TestCase):
             f.run()
         f.repos[0].commit.assert_not_called()
 
+    def test_recheck_only_confirmed_worker_with_same_issue_and_session(self):
+        f = self.f
+        f.report.update(status="blocked")
+        with self.assertRaisesRegex(RuntimeError, "blocker"):
+            f.run()
+        f.report.update(status="ready")
+        f.run(recover=True)
+        self.assertEqual(f.journal()["phase"], "complete")
+        self.assertEqual(f.journal()["original_report"]["status"], "blocked")
+        self.assertEqual(f.events[1], f.events[2])
+        f.api.issue.assert_called_once()
+        f.api.merge.assert_called_once()
+        self.assertEqual(len(f.journal()["sessions"]), 2)
+
+    def test_blocked_recheck_is_bounded(self):
+        f = self.f
+        f.report.update(status="blocked")
+        for recover in (False, True, True):
+            with self.assertRaises(RuntimeError):
+                f.run(recover=recover)
+        self.assertEqual(len(f.events), 3)
+        f.api.merge.assert_not_called()
+
     def test_invalid_development_report(self):
         self.f.report.update(status="blocked")
         with self.assertRaises(RuntimeError):
