@@ -34,6 +34,22 @@ class Policy(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.parse()
 
+    def test_summary_keeps_sessions_and_reports_private(self):
+        journal = Journal(self.root, 1)
+        journal.claim()
+        journal.bind("worker", "private-session")
+        report = {"summary": "private-summary", "evidence": "private-evidence"}
+        journal.mark("reported", issue=7, pr=8, report=report)
+
+        restored = Journal(self.root, 1)
+        self.assertEqual(restored.data["sessions"], {"worker": "private-session"})
+        self.assertEqual(restored.data["report"], report)
+        summary = restored.summary()
+        self.assertEqual(summary["issue"], 7)
+        self.assertEqual(summary["pr"], 8)
+        for value in ("private-session", *report.values()):
+            self.assertNotIn(value, json.dumps(summary))
+
     def test_lock_and_claim(self):
         with lock(self.root):
             with self.assertRaises(RuntimeError), lock(self.root):
