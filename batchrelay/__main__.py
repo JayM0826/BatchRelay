@@ -1,0 +1,89 @@
+"""Command line entry point for the trusted coordinator."""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from . import paos
+from .checks import run_test
+from .codex import Codex
+from .config import parse, require
+from .engine import Engine
+from .github import GitHub
+from .state import Journal, home, lock
+
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser(prog="batchrelay")
+    parser.add_argument("command", choices=["doctor", "status", "run", "recover", "stop", "clear-stop"])
+    parser.add_argument("profile", type=Path, help="Absolute or relative trusted plan outside Git")
+    parser.add_argument("--through", type=int, help="Last authorized batch, inclusive")
+    args = parser.parse_args(argv)
+    plan = parse(args.profile)
+    repo, first = plan["repo"], plan["first"]
+    api = GitHub(repo, plan["branch"], plan["known_prs"])
+    root = home() / "runs" / repo.lower()
+    stop = root / "STOP"
+    if args.command == "status":
+        rows = [Journal(root, int(x.name)).summary() for x in root.glob("*")
+                if x.is_dir() and x.name.isdigit()]
+        print(json.dumps({"repository": repo, "stop": stop.exists(),
+                          "batches": sorted(rows, key=lambda x: x.get("batch", 0))}, indent=2))
+        return
+    if args.command == "stop":
+        root.mkdir(parents=True, exist_ok=True)
+        stop.touch()
+        print("Stop requested. An in-flight GitHub operation may still finish.")
+        return
+    if args.command == "clear-stop":
+        with lock(root):
+            stop.unlink(missing_ok=True)
+        print("Stop cleared. No work launched.")
+        return
+    exe = shutil.which("codex")
+    require(exe and shutil.which("git") and shutil.which("curl"), "Need native Codex, Git and curl")
+    exe = str(Path(exe).resolve())
+    engine = Engine(plan, root, api, Codex(exe), exe)
+    if args.command == "doctor":
+        with lock(root), tempfile.TemporaryDirectory(dir=root) as tmp:
+            result = subprocess.run([exe, "login", "status"], capture_output=True, timeout=25)
+            require(result.returncode == 0, "Codex login unavailable")
+            base = plan["revision"]
+            require(not stop.exists(), "Stop requested")
+            require(not (root / str(first)).exists(), "First batch already claimed")
+            checkout, brief, flows = engine.prepare(Path(tmp) / "src", first, base)
+            run_test(exe, checkout.path, ["python", "-I", "-B", "-c", "print(1)"],
+                     lambda: None, 60)
+            checkout.assert_clean(base)
+            print(json.dumps({"repository": repo, "sha": base, "intake": "verified",
+                              "ci": flows, "batch": first, "count": len(plan["tasks"]),
+                              "test_groups": len(plan["tests"]) + (len(paos.TESTS) if brief else 0),
+                              "sandbox_probe": "passed", "launched": False}))
+    else:
+        require(args.through is not None, "Pass --through with the last authorized batch")
+        engine.run(args.through, recover=args.command == "recover")
+
+
+def main():
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    os.environ["GCM_INTERACTIVE"] = "never"
+    try:
+        cli()
+    except KeyboardInterrupt:
+        print("Interrupted. Inspect the durable journal before recovery.", file=sys.stderr)
+        return 130
+    except RuntimeError as e:
+        print(f"Stopped: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Stopped: {type(e).__name__}. Check the local plan and state.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,213 @@
+"""A single bounded Codex CLI turn. Keep all raw agent output private."""
+
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from typing import Callable
+from uuid import UUID
+
+
+def _environment() -> dict[str, str]:
+    # Reuse the local Codex login, never the coordinator's tokens or MCP pipes.
+    inherited = set("""
+        HOME USERPROFILE USER USERNAME HOMEDRIVE HOMEPATH LOCALAPPDATA APPDATA
+        PATH SYSTEMDRIVE WINDIR SYSTEMROOT COMSPEC PATHEXT PROGRAMDATA USERDOMAIN
+        PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 PSMODULEPATH TMP TEMP TMPDIR
+        COMMONPROGRAMFILES COMMONPROGRAMFILES(X86) ALLUSERSPROFILE COMPUTERNAME
+        CODEX_HOME CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY CODEX_POWERSHELL_PATH
+        LC_ALL LC_CTYPE LANG TERM
+    """.split())
+    env = {k: v for k, v in os.environ.items() if k.upper() in inherited}
+    env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never",
+               GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="credential.helper", GIT_CONFIG_VALUE_0="")
+    return env
+
+
+def _stop(process: subprocess.Popen) -> None:
+    if os.name == "nt":
+        if process.poll() is None:
+            killer = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+            try:
+                subprocess.run([str(killer), "/PID", str(process.pid), "/T", "/F"],
+                               timeout=10, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=10)
+
+
+def _check_id(value: str) -> None:
+    if not isinstance(value, str) or len(value) != 36:
+        raise RuntimeError("Invalid Codex thread ID")
+    try:
+        valid = str(UUID(value)) == value
+    except ValueError:
+        valid = False
+    if not valid:
+        raise RuntimeError("Invalid Codex thread ID")
+
+
+class _Turn:
+    def __init__(self, expected, on_thread):
+        self.expected = expected
+        self.on_thread = on_thread
+        self.thread = self.answer = None
+        self.started = self.done = False
+
+    def event(self, line: bytes):
+        try:
+            data = json.loads(line)
+        except (ValueError, RecursionError):
+            raise RuntimeError("Malformed Codex event") from None
+        if not isinstance(data, dict) or self.done or not isinstance(data.get("type"), str):
+            raise RuntimeError("Unexpected Codex event")
+        kind = data["type"]
+        if kind in ("error", "turn.failed"):
+            raise RuntimeError("Codex reported a failed turn")
+        if kind == "thread.started":
+            actual = data.get("thread_id")
+            _check_id(actual)
+            if self.thread or (self.expected and self.expected != actual):
+                raise RuntimeError("Codex thread changed unexpectedly")
+            self.thread = actual
+            self.on_thread(actual)
+        elif kind == "turn.started" and self.thread and not self.started:
+            self.started = True
+        elif kind == "turn.completed" and self.started and self.answer:
+            self.done = True
+        elif kind.startswith("item.") and self.started and isinstance(data.get("item"), dict):
+            item = data["item"]
+            if (kind == "item.completed" and item.get("type") == "agent_message"
+                    and item.get("phase") == "final_answer"):
+                if self.answer or not isinstance(item.get("text"), str) or not item["text"].strip():
+                    raise RuntimeError("Ambiguous Codex final answer")
+                self.answer = item["text"]
+        else:
+            raise RuntimeError("Incomplete or unexpected Codex event sequence")
+
+    def finish(self, returncode: int) -> tuple[str, str]:
+        if returncode or not self.done:
+            raise RuntimeError(f"Codex turn did not finish cleanly (exit {returncode})")
+        return self.thread, self.answer
+
+
+class Codex:
+    def __init__(self, executable: str):
+        self.executable = executable
+
+    def _command(self, cwd, writable, thread_id):
+        executable = shutil.which(self.executable)
+        if not executable:
+            raise RuntimeError("Codex executable unavailable, use the native CLI")
+        binary = Path(executable).resolve()
+        if binary.suffix.lower() in (".bat", ".cmd") or binary.is_relative_to(cwd.resolve()):
+            raise RuntimeError("Codex must be a native CLI installed outside the checkout")
+        if (cwd / ".codex" / "config.toml").exists():
+            raise RuntimeError("Refusing checkout-supplied Codex configuration")
+        mode = "workspace-write" if writable else "read-only"
+        args = [str(binary), "--no-daemon", "-a", "never", "exec",
+                "--ignore-user-config", "--json", "-C", str(cwd.resolve()), "--sandbox", mode]
+        for feature in ("apps", "plugins", "computer_use", "hooks", "multi_agent", "multi_agent_v2"):
+            args.extend(["--disable", feature])
+        if thread_id is not None:
+            _check_id(thread_id)
+            args.append("resume")
+        # Resume has its own flag parser. Explicitly set the per-turn policy there too.
+        for override in ('approval_policy="never"', f'sandbox_mode="{mode}"',
+                         'web_search="disabled"', 'sandbox_workspace_write.network_access=false',
+                         'sandbox_workspace_write.exclude_tmpdir_env_var=true',
+                         'sandbox_workspace_write.exclude_slash_tmp=true'):
+            args.extend(["-c", override])
+        if os.name == "nt":
+            # Use Codex's pre-provisioned Windows sandbox with a separate sandbox user.
+            args.extend(["-c", 'windows.sandbox="elevated"'])
+        if thread_id is not None:
+            args.append(thread_id)
+        return args + ["-"]
+
+    def run(self, cwd: Path, prompt: str, writable: bool, thread_id: str | None,
+            on_thread: Callable[[str], None], checkpoint: Callable[[], None],
+            timeout: int) -> tuple[str, str]:
+        deadline = time.monotonic() + timeout
+
+        def check():
+            checkpoint()
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Codex turn timed out")
+
+        check()
+        args = self._command(cwd, writable, thread_id)
+        turn = _Turn(thread_id, on_thread)
+        try:
+            process = subprocess.Popen(
+                args, cwd=cwd, env=_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        except OSError:
+            raise RuntimeError("Could not start the Codex CLI") from None
+
+        # Windows pipes cannot be selected. Keep the control thread responsive even
+        # when the CLI stalls before reading stdin or while streaming an event.
+        lines = queue.Queue(maxsize=16)
+        halt = threading.Event()
+
+        def emit(line):
+            while not halt.is_set():
+                try:
+                    lines.put(line, timeout=0.2)
+                    return
+                except queue.Full:
+                    pass
+
+        def stream():
+            try:
+                with process.stdout, process.stdin:
+                    process.stdin.write(prompt.encode("utf-8"))
+                    process.stdin.close()
+                    while not halt.is_set():
+                        line = process.stdout.readline(8 * 1024 * 1024)
+                        if not line:
+                            emit(None)
+                            return
+                        if not line.endswith(b"\n"):
+                            break
+                        emit(line)
+            except (ValueError, OSError):
+                pass
+            emit(b"")
+
+        reader = threading.Thread(target=stream, daemon=True)
+        try:
+            reader.start()
+            while True:
+                check()
+                try:
+                    line = lines.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                turn.event(line)
+            while process.poll() is None:
+                check()
+                time.sleep(0.05)
+            check()
+            return turn.finish(process.returncode)
+        except BaseException:
+            _stop(process)
+            raise
+        finally:
+            halt.set()
+            reader.join(timeout=2)
