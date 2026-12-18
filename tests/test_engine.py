@@ -279,6 +279,24 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(len(f.events), 3)
         f.api.merge.assert_not_called()
 
+    def test_review_gets_actual_test_results_without_arbitrary_arguments(self):
+        f = self.f
+        f.policy["tests"] = [
+            ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_paos.py"],
+            ["python", "-c", "sensitive-argument"],
+        ]
+        f.run()
+        evidence = f.journal()["test_evidence"]
+        self.assertEqual(evidence, {"revision": HEAD, "checks": [
+            {"name": " ".join(f.policy["tests"][0]), "exit_code": 0},
+            {"name": "configured local check 2", "exit_code": 0},
+        ]})
+        prompt = f.agent.run.call_args.args[1]
+        self.assertIn(json.dumps(evidence), prompt)
+        self.assertNotIn("sensitive-argument", prompt)
+        self.assertIn("Do not execute candidate code", prompt)
+        self.assertFalse(f.agent.run.call_args.args[2])
+
     def test_invalid_development_report(self):
         self.f.report.update(status="blocked")
         with self.assertRaises(RuntimeError):
