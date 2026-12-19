@@ -1,8 +1,11 @@
 """Run only administrator-selected local checks under the Codex sandbox."""
+from contextlib import contextmanager
+import errno
 import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -10,6 +13,55 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .config import require
+from .state import home
+
+
+_WINDOWS = os.name == "nt"
+_SLOTS = 8
+
+
+def _try_lock(stream, read_only):
+    """Each reader locks one byte. One writer locks the entire range."""
+    import msvcrt
+    width = 1 if read_only else _SLOTS
+    for offset in range(0, _SLOTS, width):
+        stream.seek(offset)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, width)
+        except OSError as exc:
+            if exc.errno != errno.EACCES:
+                raise
+        else:
+            return True
+    return False
+
+
+@contextmanager
+def _slot(cwd, read_only, check, timeout):
+    """Keep Windows scratch ACL changes apart even across local coordinators."""
+    if not _WINDOWS:
+        yield
+        return
+    # Never lock the checkout, a sandbox scratch directory or a plan-selected path.
+    folder = home().resolve()
+    require(not folder.is_relative_to(cwd), "Sandbox lock directory inside checkout")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / "sandbox.lock"
+    if os.path.lexists(path):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                "Invalid sandbox lock")
+    # Closing the handle releases its locks, including on process termination.
+    # Never unlink the file: another process may already have it open.
+    deadline = time.monotonic() + timeout
+    with path.open("a+b") as stream:
+        while not _try_lock(stream, read_only):
+            check()
+            require(time.monotonic() < deadline, "Sandbox admission timed out")
+            time.sleep(.1)
+        check()
+        yield
 
 
 def env():
@@ -23,19 +75,20 @@ def env():
     }
 
 
-def run_test(executable, cwd, argv, check, timeout):
+def run_test(executable, cwd, argv, check, timeout, *, read_only=False):
     check()
+    require(type(read_only) is bool, "Invalid sandbox access")
     binary = sys.executable if argv[0] == "python" else shutil.which(argv[0])
     cwd = Path(cwd).resolve()
     require(binary and Path(binary).is_absolute() and not Path(binary).resolve().is_relative_to(cwd),
             "Test executable must be installed outside the checkout")
-    with TemporaryDirectory(prefix="batchrelay-") as name:
+    with _slot(cwd, read_only, check, timeout), TemporaryDirectory(prefix="batchrelay-") as name:
         scratch = Path(name).resolve()
         require(not scratch.is_relative_to(cwd), "Test scratch directory inside checkout")
         # Explicit filesystem grants avoid workspace-write and shared temp access.
-        root = json.dumps(scratch.as_posix(), ensure_ascii=False)
-        profile = (f"permissions.{scratch.name}=" + '{filesystem={":root"="read",'
-                   + root + '="write"},network={enabled=false}}')
+        grant = "" if read_only else ',' + json.dumps(scratch.as_posix(), ensure_ascii=False) + '="write"'
+        profile = (f"permissions.{scratch.name}=" + '{filesystem={":root"="read"'
+                   + grant + '},network={enabled=false}}')
         args = [executable, "sandbox", "-c", profile, "--permission-profile", scratch.name,
                 "--include-managed-config", "--", binary, *argv[1:]]
         safe = env()
@@ -48,6 +101,7 @@ def run_test(executable, cwd, argv, check, timeout):
             if ((git / "git.exe").is_file() and git in map(Path, entries)
                     and not git.resolve().is_relative_to(cwd)):
                 safe["PATH"] = str(git) + os.pathsep + safe["PATH"]
+        check()
         _run(args, cwd, safe, check, timeout)
 
 

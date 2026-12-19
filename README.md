@@ -8,17 +8,15 @@ BatchRelay is a Windows command-line tool for maintainers of trusted GitHub repo
 
 Use it when you can split a change across files and test the parts independently. Declare prerequisites in `depends_on` and exclusive interfaces in `interfaces` under `tasks[].modules`. For a tightly coupled change, use the [single-writer plan](examples/python.json).
 
-**v0.4 gives operators five ways to control delivery.** Use the [eight-module example](examples/eight.json) and [v0.4 guide](docs/V0.4.md) to preview each choice before changing an external plan.
+**New in v0.5** · [Upgrade and examples](docs/V0.5.md) · [Compare v0.4 with v0.5](benchmarks/V05.md)
 
-- Inspect dependency bottlenecks with `plan --explain`. Share frozen contracts across implementations and tests, and prioritize ready work.
-- Run acceptance checks after integration. Start selected checks early and run independent test commands together. The full candidate suite remains required.
-- Inspect CI queue and execution times when available. Review the optional input cache examples before changing any repository workflow.
-- Limit the size of predecessor summaries and compare per-module usage with outcomes in [local reports](docs/METRICS.md).
-- Handle one narrowly authorized update to documentation or media on the base branch before the first push. The changed candidate must pass tests and independent review again.
+- **Resume an interrupted batch.** Set a retry budget in the plan. BatchRelay checks the journal, Git and GitHub before continuing. Uncertain writes require evidence.
+- **Isolate Windows tests.** BatchRelay runs tests that need writable temporary storage one at a time on Windows. Declare reviewed read-only checks separately so they can run together.
+- **Handle transient GitHub failures.** Short backoffs cover selected read failures. The transport never automatically repeats a write.
+- **Reuse compiled Rust dependencies.** Run the optional local Cargo cache tool on a trusted, pinned checkout. Measure fresh and rebuilt artifacts separately.
+- **Use idle slots.** Start a dependent module when its prerequisites pass, even while unrelated work continues. Run extra local checks during PR CI without starting a second batch.
 
-New policies are opt-in. Neither the graph analysis nor the reports change your plan. See the [upgrade steps](docs/V0.4.md#upgrade) and [controlled comparisons](benchmarks/README.md).
-
-In one eight-module live Codex trial, peak concurrency rose from 4 to 8 and local acceptance time fell from 93.87 to 71.11 seconds. The task graph and test policy changed together. See the [measurements, methodology and limits](docs/V0.4-EVALUATION.md) before applying the results to your repository.
+Keep the [v0.4 delivery policies](docs/V0.4.md) for shared contracts, early tests, compact handoffs and base reconciliation. Existing plans can adopt the v0.5 options individually. See [what changes by default](docs/V0.5.md#upgrade) before upgrading.
 
 ## Preview your first batch offline
 
@@ -45,7 +43,7 @@ labels  ─┘
 ## How a batch reaches GitHub
 
 1. **Pin the assignment.** A fresh session acknowledges the exact starting revision and task. A plan can authorize 1–8 sequential batches, each with up to 32 modules.
-2. **Develop in separate clones.** Each module gets a fresh session, its own local Git clone and a list of allowed paths. Shared paths or named interfaces put writers in separate waves. A failed module stops its peers at their next checkpoint.
+2. **Develop in separate clones.** Each module gets a fresh session, its own local Git clone and a list of allowed paths. Shared paths or named interfaces serialize writers. A failed module stops active peers at their next checkpoint.
 3. **Share context across sessions.** Workers receive versioned project and batch instructions plus compact findings from completed prerequisites. SHA-256 references identify each version outside the checkouts. Workers can reuse the same context without copying chat histories or session IDs. Context cannot grant write access.
 4. **Review the combined change.** The coordinator checks Git changes against the plan and reruns the full suite, including module tests. An independent read-only reviewer inspects the actual diff and test evidence for that commit. Optional repairs use a fresh writer, repeat the tests and require the original reviewer to approve the new revision.
 5. **Verify the merge.** The coordinator pushes the approved candidate, opens one PR, checks Actions and verifies the proposed merge. After merging, it verifies the parents, file tree and base-branch CI before handing the merged SHA to the next authorized batch. Intermediate and rejected commits stay local.
@@ -53,6 +51,7 @@ labels  ─┘
 | Plan setting | Default | What it controls |
 | --- | ---: | --- |
 | `pool.max_agents` | 4 | 1–8 concurrent module workers. Dependencies, weights, CPU and available RAM can lower actual concurrency. |
+| `pool.dynamic` | 0 | Set to 1 to [dispatch ready modules](docs/V0.5.md#schedule) across eligible waves. |
 | `pool.max_turns` | 64 | 1–256 Codex calls per batch, including acknowledgement, reviews and repairs. |
 | `pool.max_revisions` | 0 | 0–3 automatic repairs after a valid rejection. The example allows one. |
 
@@ -82,7 +81,7 @@ In the [PR #12 trial](https://github.com/JayM0826/BatchRelay/pull/12), real Code
 
 PR #12 reported **2.95–3.13×** for the individual comparisons above, including local integration, testing and review. Remote services were simulated, excluding GitHub CI and publication. The serial run overlapped other regression tests. Earlier trials hit Git checks. The final fixture pinned LF line endings. This small sample cannot predict speedups for other repositories.
 
-For a new benchmark, compare median elapsed times of successful runs on the same task and baseline, holding the test and review conditions fixed. Report failed attempts too. Scripted trials exercise the coordinator. Only `--live` measures real Codex calls and consumes quota.
+The [v0.4 comparison](docs/V0.4-EVALUATION.md) used a different task graph and test policy. For a new benchmark, compare median elapsed times of successful runs on the same task and baseline, holding the test and review conditions fixed. Report failed attempts too. Scripted trials exercise the coordinator. Live Codex trials consume quota.
 
 ## Run on a trusted repository
 
@@ -112,7 +111,7 @@ python -B -m batchrelay run $plan --through 1
 
 - `python -B -m batchrelay status $plan` shows phases, revisions and recorded peak concurrency. Protect the local journal, session IDs, reports and clones in `%LOCALAPPDATA%\BatchRelay\runs\<owner>\<repo>\<batch>` like source code. Never commit them.
 - `stop PLAN` persists a stop request. Children stop at checkpoints. In-flight GitHub operations can finish. `clear-stop PLAN` clears the flag only when idle.
-- `recover PLAN --through N` can recheck an unchanged plan during preflight, PR checks, merge reconciliation or handover. Keep the source branch until handover finishes. An uncertain merge is checked with GitHub before proceeding. A single writer that explicitly reported `blocked` before committing may revisit its draft once in the original session and deadline.
-- An interrupted module wave, unknown worker launch, expired deadline, changed plan, unsafe edit or unresolved rejection calls for investigation. Preserve the journal. Completed batches are skipped on rerun. A new plan needs a new batch number and pinned baseline.
+- Use the [recovery guide](docs/V0.5.md#resume) to choose between `recover PLAN --through N` and bounded automatic recovery. Keep the exact plan bytes, private journal, clones and source branch until handover finishes. A candidate retry still requires the complete test suite and independent review.
+- Completed batches are skipped. A changed plan, expired deadline, unsafe edit or unresolved remote write stops progression. Investigate the recorded state before authorizing a new batch number and baseline.
 
 Run `python -B -m unittest discover -s tests` for the offline suite. The optional PAOS adapter adds local simulation limits, a pinned brief generator, bilingual checkpoints, six baseline checks and path-based QEMU and Micro workflows. Review generator changes before use.

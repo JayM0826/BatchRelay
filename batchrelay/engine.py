@@ -7,11 +7,12 @@ import time
 import uuid
 from pathlib import Path
 
-from . import metrics, paos, testgate
+from . import metrics, paos, recovery, testgate
 from .codex import capture_usage
 from .checks import run_test
 from .config import configured_commands, require
 from .context import Context, publishable
+from .github import TerminalGitHubError
 from .modules import develop_modules, summaries
 from .state import Journal, lock
 from .vcs import Repo
@@ -73,10 +74,12 @@ class Engine:
     def guard(self, j):
         require(self._checked_main(j) == j.data["base"], "Base SHA moved")
 
-    def wait(self, j, predicate):
+    def wait(self, j, predicate, *, progress=None):
         end = time.monotonic() + 60 * self.p["ci_minutes"]
         while True:
             j.check()
+            if progress:
+                progress()
             if predicate():
                 j.check()
                 return
@@ -84,6 +87,8 @@ class Engine:
             for _ in range(self.poll):
                 time.sleep(1)
                 j.check()
+                if progress:
+                    progress()
 
     def prepare(self, path, n, base):
         require(self.api.main() == base, "Expected main changed")
@@ -127,7 +132,11 @@ class Engine:
                 self._active_workers += 1
             else:
                 j.update(turns=used + 1)
-            previous = j.data["sessions"].get(role)
+            # Interrupted checkouts never inherit a worker's mutable session.
+            slot = role + j.data.get("session_suffix", "")
+            if role == "reviewer":
+                slot += j.data.get("review_suffix", "")
+            previous = j.data["sessions"].get(slot)
         try:
             # The single-agent writer shares the integrator's session, but only
             # its development turn contributes to the worker concurrency graph.
@@ -148,14 +157,14 @@ class Engine:
                                  prompt_bytes=len(message.encode("utf-8"))),
                   capture_usage(usage)):
                 thread, msg = self.agent.run(repo.path, message, writable, previous,
-                                             lambda tid: j.bind(role, tid), check,
+                                             lambda tid: j.bind(slot, tid), check,
                                              self.p["turn_minutes"] * 60)
         finally:
             if worker:
                 with self._ledger:
                     self._active_workers -= 1
         check()
-        require(j.data["sessions"].get(role) == thread, "Unconfirmed session identity")
+        require(j.data["sessions"].get(slot) == thread, "Unconfirmed session identity")
         return msg.strip()
 
     def writer(self, j, repo, role, prompt, check=None):
@@ -194,7 +203,8 @@ class Engine:
 
     def tests(self, j, repo):
         commands = self.commands(j.n)
-        attempt = 1 + len(j.data.get("revisions", [])) + int("reconciliation" in j.data)
+        attempt = j.data.get("test_attempt", 0) + 1
+        j.update(test_attempt=attempt)
         passed = testgate.run_groups(self, j, repo, commands, attempt=attempt)
         require(passed == list(range(1, len(commands) + 1)), "Incomplete candidate checks")
         j.mark("tested", passed=len(commands), test_evidence=self._evidence(commands, j.data["head"]))
@@ -207,17 +217,21 @@ class Engine:
         job = self.assignment(j, task, brief)
         ref = Context(j.dir / "context").put("assignment", json.loads(job))
         repo.start(branch)
-        title = f"[BatchRelay #{n}] " + task["goal"].splitlines()[0][:100]
-        j.mark("opening", workspace=repo.path.name)
+        title, body = recovery.issue_intent(self.p, n, base, task)
         self.guard(j)
-        issue = self.api.issue(title, f"Base {base}\n\n{task['goal']}\n\n"
-                               f"Verify intake and reproduce before editing. One integrator, "
-                               f"one separate reviewer, {self.p['minutes']} minute budget, no release.")
-        j.mark("assigned", issue=issue, title=title)
+        j.mark("opening", workspace=repo.path.name, title=title, assignment_ref=ref,
+               issue_intent=recovery.intent_digest(title, body))
+        issue = self.api.issue(title, body)
+        j.mark("assigned", issue=issue)
+        self.begin_work(j, repo, task, job)
+
+    def begin_work(self, j, repo, task, job):
+        d = j.data
+        base = d["base"]
         self.guard(j)
         require(self.api.ci(base, "push", d["initial_ci"], self.base_branch), "Main CI changed")
         j.check()
-        j.mark("acknowledging", assignment_ref=ref)
+        j.mark("acknowledging")
         self._ack(j, repo, job, base)
         j.mark("acknowledged")
         self.guard(j)
@@ -356,15 +370,15 @@ class Engine:
                 report = self.writer(j, repo, "integrator", work)
                 j.mark("checkpoint_reported", report=report)
                 require(report["status"] == "ready", "Checkpoint reported a blocker")
+        implementation = head if self.is_paos else None
         if self.is_paos:
-            j.update(implementation=head)
             options = {"intake_base": d["base"]} if "reconcile_policy" in self.p else {}
             paos.checkpoint(repo.path, n, branch, head, **options)
             head = repo.commit(f"Record handover for PAOS batch {n}", list(exclude))
             if not modular and not repair and self.p.get("test_policy", {}).get("early"):
                 j.update(integrated=head)
                 self.early(j, repo, task, [])
-        return head
+        return head, implementation
 
     def _reconcile(self, j, repo, task, new_base):
         """Carry one approved, unpublished candidate onto an explicitly allowed base."""
@@ -414,27 +428,50 @@ class Engine:
         j.metrics.emit("reconcile", changed=len(changed))
         return fresh, job, head
 
-    def implement(self, j, repo, task, job):
+    def rejection(self, j, repo, review):
         d = j.data
         store = Context(j.dir / "context")
         limits = self.p.get("pool", {})
-        repair = head = None
-        j.mark("developing")
+        head = d["head"]
+        require(review.get("head") == head and review.get("verdict") == "reject",
+                "Expected rejection of this exact candidate")
+        history = d.get("revisions", [])
+        require(len(history) < limits.get("max_revisions", 0), "Review did not approve")
+        require(d["turns"] + 2 + int(self.is_paos) <= limits["max_turns"],
+                "Insufficient budget for repair and review")
+        reason = publishable({"summary": review["reason"]})["summary"]
+        require(reason != "[redacted]", "Cannot relay private review findings")
+        rejection = dict(head=head, reason=reason, test_evidence=d["test_evidence"])
+        if isinstance(repo, Repo):
+            rejection["tree"] = repo.tree(head)
+        ref = store.put("rejection", rejection)
+        j.mark("revising", revisions=history + [rejection | {"ref": ref}])
+        return store.get("rejection", ref)
+
+    def implement(self, j, repo, task, job, *, head=None, repair=None):
+        d = j.data
+        store = Context(j.dir / "context")
+        if not head and not repair:
+            j.mark("developing")
         while True:
+            implementation = d.get("implementation")
             if repair:
                 with j.metrics.span("stage", stage="repair"):
-                    head = self.write_changes(j, repo, task, job, repair)
+                    head, implementation = self.write_changes(j, repo, task, job, repair)
             elif head is None:
-                head = self.write_changes(j, repo, task, job)
+                head, implementation = self.write_changes(j, repo, task, job)
             repo.assert_clean(head)
             # A rebuild carries the already-approved delta. Earlier rejected commits
             # live in the preserved checkout and are not imported into the new one.
             offset = d.get("reconciliation", {}).get("revisions", 0)
             for rejected in d.get("revisions", [])[offset:]:
-                require(repo.paths(rejected["head"], head), "Repair repeated a rejected tree")
+                changed = (repo.tree(head) != rejected["tree"] if "tree" in rejected
+                           else repo.paths(rejected["head"], head))
+                require(changed, "Repair repeated a rejected tree")
             paths = repo.paths(d["base"], head)
             require(paths, "Empty candidate")
-            j.mark("candidate", head=head, paths=paths, required=self.flows(paths, j.n))
+            j.mark("candidate", head=head, implementation=implementation, paths=paths, required=self.flows(paths, j.n),
+                   review=None, passed=0, test_evidence=None)
             with j.metrics.span("stage", stage="test_suite"):
                 self.tests(j, repo)
             with j.metrics.span("stage", stage="review"):
@@ -457,16 +494,7 @@ class Engine:
                             "Reconciled main CI changed")
                     self.guard(j)
                 break
-            history = d.get("revisions", [])
-            require(len(history) < limits.get("max_revisions", 0), "Review did not approve")
-            require(d["turns"] + 2 + int(self.is_paos) <= limits["max_turns"],
-                    "Insufficient budget for repair and review")
-            reason = publishable({"summary": review["reason"]})["summary"]
-            require(reason != "[redacted]", "Cannot relay private review findings")
-            rejection = dict(head=head, reason=reason, test_evidence=d["test_evidence"])
-            ref = store.put("rejection", rejection)
-            j.mark("revising", revisions=history + [rejection | {"ref": ref}])
-            repair = store.get("rejection", ref)
+            repair = self.rejection(j, repo, review)
             job = json.dumps(store.get("assignment", d["assignment_ref"]), ensure_ascii=False)
         if "pool" in self.p:
             # Only a compact, coordinator-observed handover crosses the batch boundary.
@@ -499,25 +527,25 @@ class Engine:
     def finish_candidate(self, j, repo, job):
         d = j.data
         base, head = d["base"], d["head"]
-        branch, title, issue = d["branch"], d["title"], d["issue"]
-        note = ""
-        if "reconciliation" in d:
-            original = d["reconciliation"]["prior"]["base"]
-            note = (f"Original intake {original}. Rebuilt, retested and reviewed on {base}. "
-                    "已在新主线重新构建、测试和审核。\n\n")
-        j.mark("publishing")
+        self.check_evidence(j, repo)
+        body = recovery.pull_body(d)
+        j.mark("publishing", pull_intent=recovery.intent_digest(d["branch"], head, base, d["title"], body))
         with j.metrics.span("stage", stage="publish"):
             repo.push(head)
-            j.check()
-            pr = self.api.pull(branch, title, f"Tracks #{issue}\n\nBase {base}\n\nCandidate {head}\n\n{note}"
-                               f"Independent read-only Codex review passed. {d['passed']} local test "
-                               "groups passed. This is an automated report, with no human approval claim.")
-            j.mark("pr_open", pr=pr)
+            j.mark("pushed")
+            self.request_pr(j, body)
         self.deliver(j, repo)
 
-    def deliver(self, j, repo):
+    def request_pr(self, j, body):
         d = j.data
-        n, base, head, branch = d["pr"], d["base"], d["head"], d["branch"]
+        j.check()
+        j.mark("requesting_pr")
+        pr = self.api.pull(d["branch"], d["title"], body)
+        j.mark("pr_open", pr=pr)
+
+    def check_evidence(self, j, repo=None):
+        d = j.data
+        head, base = d["head"], d["base"]
         # Recovery must not mistake an approval or tests for an earlier tree
         # for the evidence on the candidate about to be merged.
         review = d.get("review") or {}
@@ -525,9 +553,17 @@ class Engine:
         require(review.get("head") == head and review.get("verdict") == "approve"
                 and type(d.get("passed")) is int and d["passed"] == len(commands)
                 and d.get("test_evidence") == self._evidence(commands, head)
-                and sorted(d["paths"]) == sorted(repo.paths(base, head))
+                and (repo is None or sorted(d["paths"]) == sorted(repo.paths(base, head)))
                 and d.get("required") == self.flows(d["paths"], j.n),
                 "Delivery evidence does not match the candidate")
+        if self.p.get("ci_checks") and d["phase"] in ("merging", "merged", "handover"):
+            require(d.get("ci_check_evidence") == self._evidence(self.p["ci_checks"], head),
+                    "Extra PR evidence missing or stale")
+
+    def deliver(self, j, repo):
+        d = j.data
+        n, base, head, branch = d["pr"], d["base"], d["head"], d["branch"]
+        self.check_evidence(j, repo)
 
         def ready():
             pr = self.api.pr(n)
@@ -541,24 +577,21 @@ class Engine:
                     and pr["mergeable"] is True and pr["mergeable_state"] == "clean")
         if d["phase"] == "pr_open":
             with j.metrics.span("stage", stage="pr_wait"):
-                self.wait(j, ready)
+                recovery.wait_for_pr(self, j, repo, ready)
             synthetic = repo.verify_pr(n, base, head)
             repo.assert_clean(head)
             self.guard(j)
             require(ready(), "PR checks changed before merge")
             require(repo.verify_pr(n, base, head) == synthetic, "Synthetic merge changed")
             require(self.api.main() == base, "Main drift before merge")
+            if self.p.get("ci_checks"):
+                require(d.get("ci_check_evidence") == self._evidence(self.p["ci_checks"], head),
+                        "Extra PR evidence missing or stale")
             j.mark("merging", synthetic=synthetic, checks=self.api.links.get(head, []))
             j.check()
             with j.metrics.span("stage", stage="merge"):
                 merged = self.api.merge(n, head, base, branch)
             j.mark("merged", merged=merged)
-        if d["phase"] == "merging":
-            # Never replay a PUT after an ambiguous network response.
-            pr = self.api.pr(n)
-            require(pr.get("merged") is True and pr["head"]["sha"] == head,
-                    "Unknown merge outcome. No retry")
-            j.mark("merged", merged=pr["merge_commit_sha"])
         merged = d["merged"]
         repo.verify_merged(merged, base, head)
         with j.metrics.span("stage", stage="main_wait"):
@@ -583,11 +616,20 @@ class Engine:
                     "A matching plan is required for further work. 后续批次以外部授权计划为准。")
             j.mark("handover", handover=body, elapsed=elapsed)
         with j.metrics.span("stage", stage="handover"):
-            self.api.comment_once(n, d["handover"])
-            j.check()
-            self.api.comment_once(d["issue"], d["handover"])
-            j.check()
-            self.api.close(d["issue"])
+            for key, method, args in (
+                ("pull_note", self.api.comment_once, (n, d["handover"])),
+                ("issue_note", self.api.comment_once, (d["issue"], d["handover"])),
+                ("closed_issue", self.api.close, (d["issue"],)),
+            ):
+                j.check()
+                if d.get(key) == "confirmed":
+                    continue
+                if d.get(key) == "pending":
+                    method(*args, confirm_only=True)
+                else:
+                    j.update(**{key: "pending"})
+                    method(*args)
+                j.update(**{key: "confirmed"})
         j.mark("complete", halt=None)
 
     def run(self, through, recover=False, *, preflight=None):
@@ -612,46 +654,63 @@ class Engine:
                         base = d["merged"]
                         print(f"#{n} already complete", flush=True)
                         continue
-                    require(recover and d["phase"] in (
-                            "claimed", "verified", "reported", "pr_open", "merging", "merged", "handover"),
+                    require(recovery.allowed(d, p, manual=recover),
                             "Existing claim. No blind retry of prior work")
-                j.check()
-                # Recovery can finish a delivery and then enter a fresh batch.
-                # Probe before the first claim or retry, without touching its journal.
-                if preflight is not None and (not d or d["phase"] in ("claimed", "verified", "reported")):
-                    self.codex_version = preflight()
-                    preflight = None
-                    j.check()
                 resumed = bool(d)
-                if not resumed:
-                    j.claim(plan=p["digest"], base=base, deadline=time.time() + p["minutes"] * 60,
-                            branch=f"relay/batch-{n}-{base[:10]}", metrics_schema=1)
-                with metrics.record_batch(j, resumed, self.trial_mode, self.codex_version):
-                    observe = getattr(self.api, "observe_ci", None)
+                manual = recover and resumed
+                while True:
+                    j.check()
+                    # Probe before charging for recovery or touching a new journal.
+                    if preflight and (not d or d["phase"] not in recovery.REMOTE):
+                        self.codex_version = preflight()
+                        preflight = None
+                        j.check()
+                    if resumed:
+                        if d["phase"] in recovery.REMOTE:
+                            self.check_evidence(j)
+                        recovery.charge(j, p, manual)
+                    else:
+                        j.claim(plan=p["digest"], base=base, deadline=time.time() + p["minutes"] * 60,
+                                branch=f"relay/batch-{n}-{base[:10]}", metrics_schema=1)
                     try:
-                        if hasattr(self.api, "observe_ci"):
-                            self.api.observe_ci = lambda **data: j.metrics.emit("ci", **data)
-                        self._execute_batch(j, p["tasks"][n-first], base, resumed)
+                        self._attempt(j, p["tasks"][n-first], base, resumed)
                         base = j.data["merged"]
-                    except BaseException as e:
-                        j.mark(j.data["phase"], halt=type(e).__name__)
+                        break
+                    except TerminalGitHubError:
                         raise
-                    finally:
-                        if hasattr(self.api, "observe_ci"):
-                            self.api.observe_ci = observe
+                    except RuntimeError:
+                        if not recovery.allowed(j.data, p, manual=False):
+                            raise
+                        resumed, manual = True, False
+
+    def _attempt(self, j, task, base, resumed):
+        with metrics.record_batch(j, resumed, self.trial_mode, self.codex_version):
+            observe = getattr(self.api, "observe_ci", None)
+            check = getattr(self.api, "check", None)
+            try:
+                if hasattr(self.api, "observe_ci"):
+                    self.api.observe_ci = lambda **data: j.metrics.emit("ci", **data)
+                if hasattr(self.api, "check"):
+                    self.api.check = j.check
+                self._execute_batch(j, task, base, resumed)
+            except BaseException as error:
+                j.mark(j.data["phase"], halt=type(error).__name__)
+                raise
+            finally:
+                if hasattr(self.api, "observe_ci"):
+                    self.api.observe_ci = observe
+                if hasattr(self.api, "check"):
+                    self.api.check = check
 
     def _execute_batch(self, j, task, base, resumed):
         d = j.data
-        if d["phase"] == "reported":
-            self.retry_draft(j, task)
-        elif d["phase"] not in ("claimed", "verified"):
-            repo = self.checkout(j.dir / ("recover-" + uuid.uuid4().hex[:8]),
-                                 self.url, self.base_branch)
-            repo.recover(d["branch"], d["head"])
-            self.deliver(j, repo)
-        else:
+        if d["phase"] in recovery.INTAKE:
             path = j.dir / ("intake-" + uuid.uuid4().hex[:8] if resumed else "src")
             with j.metrics.span("stage", stage="intake"):
                 repo, brief, required = self.prepare(path, j.n, base)
             j.mark("verified", initial_ci=required)
             self.develop(j, repo, task, brief)
+        elif d["phase"] == "reported" and d["report"]["status"] == "blocked":
+            self.retry_draft(j, task)
+        else:
+            recovery.resume(self, j, task)

@@ -2,9 +2,9 @@
 
 [Preview / 预览](#preview) · [Local trial / 本地试跑](#trial) · [GitHub setup / 接入仓库](#configure) · [Run / 运行](#operate) · [Metrics / 指标](#metrics) · [Recovery / 恢复](#recovery)
 
-**Using v0.4?** Preview the [eight-module example and upgrade steps](V0.4.md). The guide covers frozen contracts, priority, early and parallel tests, CI input caches, compact context and the one-time check for a changed base. For a scripted comparison with v0.3, see [benchmarks](../benchmarks/README.md#compare).
+**Starting with v0.5?** Keep the first preview simple. After the trial, use the [v0.5 examples](V0.5.md) to schedule work as dependencies finish, isolate Windows tests, run extra checks during PR CI, set a recovery budget and measure local Rust cache reuse. The guide also covers GitHub read retries. See the [v0.4 reference](V0.4.md) for shared contracts, early checks, compact context and the one-time base update.
 
-**使用 v0.4 时**，可先查看[八模块示例和升级步骤](V0.4.md)，了解固定约定、优先派发、提前与并行测试、CI 输入缓存、紧凑上下文及一次性基线更新。与 v0.3 的脚本对比方法见[基准测试](../benchmarks/README.md#compare)。
+**初次使用 v0.5 时**，请先完成基础预览和试跑。再按 [v0.5 示例](V0.5.md)随依赖完成情况动态派工、隔离 Windows 测试、在等待 PR 验证时运行附加检查、设置恢复预算并测量本地 Rust 编译缓存的复用。指南也说明了 GitHub 读取重试策略。[v0.4 参考](V0.4.md)介绍共享约定、提前检查、紧凑上下文和一次性基线更新。
 
 **Start offline.** The first two steps use Windows PowerShell, Python 3.11+ and Git. Open PowerShell at the root of a trusted BatchRelay source checkout containing `batchrelay/`, `examples/` and `benchmarks/`. Keep that window open to reuse the variables. No package installation, GitHub login or Codex quota is needed for these steps.
 
@@ -150,7 +150,10 @@ Get-Content -Raw -LiteralPath $plan
 | `modules` | Give each module a unique lowercase ID, goal and paths. Use `depends_on` for prerequisites and `interfaces` for exclusive resources. Shared paths or interfaces serialize writers. / 每项指定唯一小写编号、目标和路径。用 `depends_on` 写明前置模块，用 `interfaces` 标记独占资源。路径或接口重叠会让相关模块依次执行。 |
 | `context` | Put project conventions at the top level and acceptance details on the task. Each worker receives the shared version and filtered summaries of completed prerequisites. Review uses the actual diff and test evidence. / 项目级填写通用约定，任务级填写验收细节。不同会话可读取同一版本及前置模块经过滤的摘要。独立审核以真实差异和测试证据为依据。 |
 | `tests`, `workflows` | Use argument arrays. Module tests run in their clone and again on the integrated candidate. List workflow **filenames** such as `ci.yml`. / 测试按参数数组填写。模块测试会在独立克隆和集成版本各执行一次。工作流填文件名，如 `ci.yml`。 |
-| `pool` | Set `max_agents` from 1 to 8. Check `min_turns` against `max_turns`. CPU, RAM, weights and dependencies affect actual parallelism. See [limits](ADR-002.md). / 设置 1 至 8 的并发上限，核对最低调用次数和预算。实际并发还受 CPU、内存、权重与依赖影响。详见[资源限制](ADR-002.md)。 |
+| `pool` | Set `max_agents` from 1 to 8. Check `min_turns` against `max_turns`. CPU, RAM, weights and dependencies affect actual parallelism. Enable `dynamic` with integer 1 when independent work can overlap. / 并发上限设为 1 至 8，核对最低调用次数和预算。实际并发还受 CPU、内存、权重与依赖影响。独立任务可交错执行时，把 `dynamic` 设为整数 1。 |
+| `test_policy` | Combine [read-only checks](V0.5.md#sandbox) with explicitly reviewed parallel groups. Indexing starts at 1 and must work for every batch. / 对已审核的并行组标记[只读检查](V0.5.md#sandbox)。编号从 1 开始，须适用于每一批。 |
+| `ci_checks` | Add [required local checks during PR CI](V0.5.md#ci) as argument arrays. Keep the full candidate suite. / 以参数数组添加[等待 PR 验证期间的必需本地检查](V0.5.md#ci)，保留完整候选测试集。 |
+| `recovery_policy` | Allow [bounded recovery](V0.5.md#resume) before you start. Keep the operator's plan unchanged after a claim. / 启动前设置[有次数上限的恢复策略](V0.5.md#resume)。领取任务后保持计划原文不变。 |
 
 <a id="operate"></a>
 ## 4. Verify and run · 预检与交付
@@ -180,9 +183,9 @@ $plan = Join-Path $env:LOCALAPPDATA "BatchRelay-plan-1.json"
 python -B -m batchrelay status "$plan"
 ```
 
-Follow `wave`, `peak_workers` and `turns`. `pr_open` means merge checks are pending. `merged` still requires post-merge verification and handover. Look for `phase = complete` and match `merged` to the GitHub merge commit. The issue and PR contain the handover and CI links.
+Follow `wave`, `peak_workers` and `turns`. Dynamic dispatch can overlap logical waves. Use the timeline to see actual overlap. `pr_open` means merge checks are pending. `merged` still requires post-merge verification and handover. Look for `phase = complete` and match `merged` to the GitHub merge commit. The issue and PR contain the handover and CI links.
 
-关注 `wave`、`peak_workers` 和 `turns`。`pr_open` 表示还在等待合并检查，`merged` 之后仍需验证主线并交接。看到 `phase = complete` 后，将 `merged` 与 GitHub 合并提交核对。议题和 PR 中可查看交接记录及 CI 链接。
+关注 `wave`、`peak_workers` 和 `turns`。动态派工时，依赖图中的轮次可能交错，实际重叠时间以时间线为准。`pr_open` 表示还在等待合并检查，`merged` 之后仍需验证主线并交接。看到 `phase = complete` 后，将 `merged` 与 GitHub 合并提交核对。议题和 PR 中可查看交接记录及 CI 链接。
 
 <a id="metrics"></a>
 ### Inspect a recorded batch · 查看已有批次的指标
@@ -215,14 +218,15 @@ To request a stop, run `python -B -m batchrelay stop "$plan"` in the second wind
 | Plan rejected / 计划被拒 | Move the copy outside every Git checkout. Check nested paths, dependencies, duplicate IDs and the call budget. / 将副本放在所有 Git 工作区之外，检查路径范围、依赖关系、重复编号与调用预算。 |
 | `doctor` stops / 预检失败 | Verify native CLI login, sandbox, noninteractive Git access, exact SHA, workflow filenames and job results. Resolve unknown PRs, open BatchRelay issues or blocking labels. / 检查原生 CLI 登录、沙箱、免交互 Git 凭据、提交版本、工作流文件名和作业结果。核实未识别的 PR、尚未关闭的批次议题或阻塞标签。 |
 | Changed base / 基线变化 | The [one-time exception](V0.4.md) requires prior authorization and applies only at the approved, pre-push checkpoint. Otherwise inspect the journal and GitHub before planning a new batch. / [一次性例外](V0.4.md)须事先授权，仅在审核通过、尚未推送的检查点适用。其他情况需先核查日志和 GitHub 状态，再安排新批次。 |
-| `claimed`, `verified` | After fixing preflight, recovery can retry intake within the original deadline. / 排除预检问题后，可在原截止时间内恢复接单。 |
-| `reported` | One recovery is possible for an explicitly blocked single-writer draft before commit. / 只有单写入者在提交前明确报告阻塞的草稿，才允许恢复一次。 |
-| `pr_open`, `merging`, `merged`, `handover` | Check the PR, branch, actual merge and Actions. Recovery reconciles available evidence. It never resends an uncertain merge request. / 先检查 PR、分支、实际合并及 Actions。恢复时会核对已有证据。合并结果不明时不会再次发送合并请求。 |
-| Interrupted module, failed test, unresolved rejection or expired deadline / 模块中断、测试失败、审核未通过或超时 | Inspect the private journal and GitHub state. Resolve outstanding work before authorizing a new number and baseline. Never delete a claim to trigger a retry. / 核对私有日志和 GitHub 状态。处理已有工作后，才授权新编号与新基线。不要删除领取记录来触发重试。 |
+| `claimed`, `verified` | Check the original deadline and pinned base before retrying intake. / 重试接单前，核对原截止时间和固定基线。 |
+| Interrupted writer / 写入会话中断 | Preserve its checkout and journal. [Restart rules](V0.5.md#resume) restrict when the coordinator may launch fresh work. / 保留工作副本与日志。调度器仅在符合[重启条件](V0.5.md#resume)时重新派工。 |
+| Failed or interrupted checks / 测试失败或中断 | Inspect the command, candidate SHA and temporary storage. Recovery of a clean unpublished candidate still requires all checks and independent review. / 核对命令、候选提交与临时目录。恢复未发布且工作区干净的候选提交后，仍须完整测试与独立审核。 |
+| PR, merge or handover interrupted / PR、合并或交接中断 | Preserve the branch and inspect the PR, actual merge and Actions. [Recovery](V0.5.md#resume) checks existing evidence. It never resends an uncertain merge request. / 保留分支，检查 PR、实际合并及 Actions。[恢复流程](V0.5.md#resume)核对已有证据，合并结果不明时不会重发合并请求。 |
+| Expired deadline or unverifiable state / 已超时或状态无法核实 | Inspect the private journal and GitHub. Resolve outstanding work before authorizing a new number and baseline. Never delete a claim to trigger a retry. / 核对私有日志和 GitHub 状态。处理已有工作后再授权新编号与新基线。不要删除领取记录来触发重试。 |
 
-Only for a confirmed recoverable batch, use the unchanged plan and original bound. Recovery can perform real writes. Protect the private journal and clones under `%LOCALAPPDATA%\BatchRelay\runs\<owner>\<repo>\<batch>`.
+Use the unchanged plan and original bound for manual recovery. Recovery can perform real writes. Protect the private journal and clones under `%LOCALAPPDATA%\BatchRelay\runs\<owner>\<repo>\<batch>`. The [v0.5 recovery guide](V0.5.md#resume) covers automatic attempts and mandatory stops.
 
-仅在确认当前批次可恢复时，使用未改动的计划和原批次上限执行下列命令。恢复可能产生真实写入。请保护 `%LOCALAPPDATA%\BatchRelay\runs\<owner>\<repo>\<batch>` 下的私有日志和克隆。
+手动恢复时沿用原计划与原批次上限。恢复可能产生真实写入，请保护 `%LOCALAPPDATA%\BatchRelay\runs\<owner>\<repo>\<batch>` 下的私有日志和克隆。[v0.5 恢复指南](V0.5.md#resume)列出自动恢复和必须停止的条件。
 
 ```powershell
 python -B -m batchrelay recover "$plan" --through 1

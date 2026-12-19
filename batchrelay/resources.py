@@ -18,6 +18,7 @@ _LIMITS = {
     "max_turns": (64, 1, 256),
     "max_revisions": (0, 0, 3),
     "prioritize": (0, 0, 1),
+    "dynamic": (0, 0, 1),
     "cpu_limit_percent": (90, 0, 100),
     "memory_per_weight_mib": (256, 0, 65536),
     "reserve_memory_mib": (512, 0, 1048576),
@@ -30,8 +31,8 @@ def policy(pool: dict) -> dict:
         raise RuntimeError("Unsupported module pool configuration")
     result = {}
     for name, (default, low, high) in _LIMITS.items():
-        # Absent means FIFO. Keep older normalized pool records unchanged.
-        if name == "prioritize" and name not in pool:
+        # Absent means FIFO with wave barriers. Keep older normalized records unchanged.
+        if name in ("prioritize", "dynamic") and name not in pool:
             continue
         value = pool.get(name, default)
         if type(value) is not int or not low <= value <= high:

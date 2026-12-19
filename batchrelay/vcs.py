@@ -1,5 +1,6 @@
 """Coordinator-owned Git clones. No shell, shared worktree or overwrite push."""
 
+from copy import copy
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,34 @@ def _safe_path(root: Path | None, name: str):
         if root is not None:
             root /= component
             _plain(root)
+
+
+def _recovery_checkout(root: Path):
+    """Do not execute Git in a redirected or partially rewritten checkout."""
+    _plain(root)
+    _plain(root / ".git")
+    _require((root / ".git").is_dir() and (root / ".git/config").is_file(),
+             "Expected a private Git directory")
+    pending = [root]
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    # DirEntry.stat reports zero links on Windows. lstat reads
+                    # the actual hard-link count without following a symlink.
+                    info = os.lstat(entry.path)
+                    _require(not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                             "Unexpected reparse point in candidate")
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(entry.path)
+                    else:
+                        _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                                 "Unexpected link or special file in candidate")
+    except OSError:
+        raise RuntimeError("Cannot verify candidate filesystem") from None
+    for name in ("config.worktree", "info/attributes", "shallow", "MERGE_HEAD", "CHERRY_PICK_HEAD",
+                 "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "index.lock"):
+        _require(not os.path.lexists(root / ".git" / name), "Unexpected Git recovery state")
 
 
 class Repo:
@@ -120,15 +149,117 @@ class Repo:
             _require(any(name.startswith(a) if a.endswith("/") else name == a for a in allowed),
                      "Out-of-scope draft")
 
-    def recover(self, branch: str, head: str) -> None:
+    def remote_tip(self, branch: str) -> str | None:
+        """Resolve one exact head. A transport failure cannot prove absence."""
+        ref = _ref(branch)
+        _require(self._config and self._head, "Expected a trusted clone")
+        self._run("check-ref-format", ref)
+        answer = self._run("ls-remote", "--refs", "--heads", "origin", ref)
+        if not answer:
+            return None
+        # ls-remote also matches suffixes. Never infer ownership from such a match.
+        sha, _, found = answer.partition("\t")
+        _require(found == ref and sha != "0" * 40, "Ambiguous remote branch")
+        return _sha(sha)
+
+    def reopen_candidate(self, reference, branch: str, base: str, head: str, allowed: list[str],
+                         *, implementation=None, checkpoints=()) -> None:
+        """Bind an unpublished, clean candidate after checking it against a fresh base."""
+        self._candidate(reference, branch, base, head, allowed, implementation, checkpoints,
+                        restore=False)
+
+    def restore_candidate(self, reference, branch: str, base: str, head: str, allowed: list[str],
+                          *, implementation=None, checkpoints=()):
+        """Rebuild a pinned candidate in reference without touching a partial repair."""
+        self._candidate(reference, branch, base, head, allowed, implementation, checkpoints,
+                        restore=True)
+        reference._run("checkout", "--no-track", "-b", branch, head)
+        reference._head, reference.branch = head, branch
+        reference.assert_clean(head)
+        return reference
+
+    def _candidate(self, reference, branch, base, head, allowed, implementation, checkpoints,
+                   *, restore):
+        from .config import paths
+        from .graph import _overlap, _scope
+        from .isolation import _delta, _disjoint, _independent
+
+        paths(allowed)
+        ref = _ref(branch)
+        here, fresh = self.path.resolve(), reference.path.resolve()
+        _require(self._config is None and reference._config and reference.url == self.url
+                 and reference.branch == reference.base == self.base
+                 and branch.casefold() != self.base.casefold()
+                 and not here.is_relative_to(fresh) and not fresh.is_relative_to(here),
+                 "Invalid candidate reference")
+        impl = _sha(implementation) if implementation is not None else _sha(head)
+        _require(_sha(base) != impl and bool(checkpoints) == (impl != _sha(head))
+                 and all(name in allowed for name in checkpoints),
+                 "Unexpected candidate commit layout")
+        _recovery_checkout(self.path)
+        # Keep the caller unbound on *any* failure, including a changed local config.
+        candidate = copy(self)
+        candidate._config = reference._config
+        candidate._head, candidate.branch = head, branch
+        for repo in (reference, candidate):
+            _independent(repo)
+            _require(repo._run("rev-parse", _ref(self.base), "refs/remotes/origin/" + self.base)
+                     == f"{base}\n{base}", "Pinned main ref changed")
+            _require(not repo._run("for-each-ref", "--format=%(refname)",
+                                   "refs/remotes/origin/" + branch), "Feature already published")
+        reference.assert_clean(base)
+        _require(candidate._run("symbolic-ref", "HEAD") == ref, "Candidate branch changed")
+        if not restore:
+            candidate.assert_clean(head)
+        _require(reference.remote_tip(branch) is None, "Feature already published")
+
+        # An interrupted repair may already have moved the local ref. Only the
+        # journal-pinned object may cross into the clean checkout in that case.
+        # Explicit v2 is necessary for a local, unadvertised pre-repair commit
+        # when Git for Windows 2.24 defaults to the older transport.
+        reference._run("-c", "protocol.version=2", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
+                       "--no-recurse-submodules", "--", here.as_posix(), head if restore else ref)
+        _require(reference._run("rev-parse", "FETCH_HEAD") == head and
+                 reference._run("show", "-s", "--format=%H %P", impl) == f"{impl} {base}",
+                 "Candidate changed or has unexpected parents")
+        delta = _delta(reference, base, impl)
+        _require(delta and len(delta) % 2 == 0, "Empty or invalid implementation")
+        names = delta[1::2]
+        _disjoint(names)
+        _require(not _overlap(_scope(names), _scope(checkpoints)),
+                 "Checkpoint changes in implementation")
+        for row, name in zip(delta[::2], names):
+            _safe_path(self.path, name)
+            _require(set(row[1:].split()[:2]) <= {"000000", "100644", "100755"}
+                     and any(name.startswith(p) if p.endswith("/") else name == p for p in allowed),
+                     "Unsafe or out-of-scope implementation")
+        if checkpoints:
+            reference._verify_checkpoint(head, impl, checkpoints)
+        reference._run("diff", "--check", base, head, "--")
+        if not restore:
+            candidate.assert_clean(head)
+            self._config, self._head, self.branch = candidate._config, head, branch
+
+    def recover(self, branch: str, head: str, *,
+                merged: tuple[str, str] | None = None) -> None:
+        """Recover the feature, allowing deletion only after a verified merge."""
         _sha(head)
         _ref(branch)
         _require(branch.casefold() != self.base.casefold(), "Expected a feature branch")
         self._clone()
         self._run("check-ref-format", _ref(branch))
         remote_ref = f"refs/remotes/origin/{branch}"
-        _require(self._run("rev-parse", "--verify", remote_ref) == head,
-                 "Remote feature branch changed before recovery")
+        if merged is None:
+            _require(self._run("rev-parse", "--verify", remote_ref) == head,
+                     "Remote feature branch changed before recovery")
+        else:
+            base, sha = merged
+            found = self._run("for-each-ref", "--format=%(objectname) %(refname)", remote_ref)
+            _require(found in ("", f"{head} {remote_ref}"),
+                     "Remote feature branch changed before recovery")
+            _require(self._run("rev-parse", _ref(self.base)) == _sha(sha),
+                     "Cloned main differs from the API merge result")
+            self._verify_merge_tree(sha, _sha(base), head)
         self._run("checkout", "--no-track", "-b", branch, head)
         self._head = head
         self.branch = branch
@@ -226,6 +357,14 @@ class Repo:
                           checkpoints: tuple[str, ...]) -> None:
         """Remove exactly one unpublished handover before revising its implementation."""
         self._local_feature(head)
+        self._verify_checkpoint(head, implementation, checkpoints)
+        # A two-tree checkout refuses clobbering local edits. Move only the
+        # verified feature ref and only if its original tip is still current.
+        self._run("read-tree", "-m", "-u", head, implementation)
+        self._move_feature(head, implementation)
+
+    def _verify_checkpoint(self, head: str, implementation: str,
+                           checkpoints: tuple[str, ...]) -> None:
         _require(self._run("show", "-s", "--format=%P", head) == _sha(implementation),
                  "Unexpected checkpoint parent")
         raw = self._run("diff", "--raw", "--no-renames", "-z",
@@ -237,10 +376,6 @@ class Repo:
             old, new, _, _, status = row[1:].split()
             _require(status == "M" and old == new and new in ("100644", "100755"),
                      "Expected regular checkpoint edits")
-        # A two-tree checkout refuses clobbering local edits. Move only the
-        # verified feature ref and only if its original tip is still current.
-        self._run("read-tree", "-m", "-u", head, implementation)
-        self._move_feature(head, implementation)
 
     def paths(self, base: str, head: str) -> list[str]:
         return self._run("diff", "--name-only", "--no-renames", "-z",
@@ -277,14 +412,20 @@ class Repo:
         # A recovery clone may already contain the completed merge on main.
         _require(local_base == _sha(base) or (ref == _ref(self.base) and local_base == sha),
                  "Merge base changed")
+        self._verify_merge_tree(sha, base, head)
+        return sha
+
+    def _verify_merge_tree(self, sha: str, base: str, head: str) -> None:
         tree = self._run("rev-parse", head + "^{tree}")
         _require(self._run("show", "-s", "--format=%P %T", sha) == f"{base} {head} {tree}",
                  "Merge parents or tree differ from the tested change")
-        return sha
 
     def verify_pr(self, n: int, base: str, head: str) -> str:
         _require(type(n) is int and n > 0, "Invalid pull request number")
         return self._verify_merge(f"refs/pull/{n}/merge", base, head)
+
+    def tree(self, head: str) -> str:
+        return _sha(self._run("rev-parse", _sha(head) + "^{tree}"))
 
     def verify_merged(self, sha: str, base: str, head: str) -> None:
         _require(self._verify_merge(_ref(self.base), base, head) == _sha(sha),

@@ -100,6 +100,29 @@ def schedule(modules: list[dict]) -> dict[str, tuple[str, ...]]:
     return _graph(modules)[0]
 
 
+def barriers(groups, modules, pool):
+    """End a dispatch region at joint checks and before repeated file ownership.
+
+    Indices are one-based graph depths. The final boundary is implicit.
+    """
+    # A single lane cannot overlap dependency levels. Avoid staging the
+    # growing prefix of a linear chain in each successor's private clone.
+    if (not pool.get("dynamic") or pool.get("max_agents") == 1
+            or all(len(group) == 1 for group in groups)):
+        return list(range(1, len(groups)))
+    result, prior = [], []
+    for level, group in enumerate(groups, 1):
+        scopes = [_scope(modules[key]["allowed"]) for key in group]
+        if any(_overlap(a, b) for a in prior for b in scopes):
+            result.append(level - 1)
+            prior.clear()
+        prior.extend(scopes)
+        if level < len(groups) and any(modules[key].get("acceptance") for key in group):
+            result.append(level)
+            prior.clear()
+    return result
+
+
 def _chains(deps):
     """Longest downstream path per node in a topologically ordered schedule."""
     chains = {}
@@ -151,7 +174,13 @@ def insights(task: dict, pool: dict) -> dict:
     width = max(map(len, groups), default=0)
     if peak < min(width, cap):
         advice.append("Split heavy modules into smaller independent changes before raising the worker limit.")
-    return dict(critical_chain=chain, critical_depth=len(chain), conflicts=conflicts,
+    dynamic = {}
+    if pool.get("dynamic"):
+        ends = barriers(groups, modules, pool)
+        dynamic.update(dynamic=int(len(groups) > len(ends) + 1), dynamic_barriers=ends)
+        advice.append("Wave widths are static. Independent work at different depths may overlap."
+                      if dynamic["dynamic"] else "This task retains wave boundaries.")
+    return dict(critical_chain=chain, critical_depth=len(chain), conflicts=conflicts, **dynamic,
                 max_ready=width, parallel_cap=peak, advice=advice,
                 dispatch_order=[dispatch_order(group, modules, pool, deps) for group in groups])
 

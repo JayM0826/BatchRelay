@@ -52,14 +52,20 @@ def _preview(plan, explain=False):
             "weights": {m["id"]: m.get("weight", 1) for m in modules},
             "min_turns": min_turns(task, paos=plan["adapter"] == "paos"),
         })
-        if modules and (explain or plan["pool"].get("prioritize") or "contracts" in task
+        if modules and (explain or plan["pool"].get("prioritize") or plan["pool"].get("dynamic")
+                        or "contracts" in task
                         or "test_policy" in plan or "context_policy" in plan
                         or any({"acceptance", "kind", "consumes"} & m.keys() for m in modules)):
             from .graph import insights
             batches[-1]["insights"] = insights(task, plan["pool"])
         if "reconcile_policy" in plan:
             batches[-1]["turns_with_reconciliation"] = batches[-1]["min_turns"] + 2
-    return {"launched": False, "pool": plan.get("pool"), "batches": batches}
+    preview = {"launched": False, "pool": plan.get("pool"), "batches": batches}
+    if "recovery_policy" in plan:
+        preview["recovery_policy"] = plan["recovery_policy"]
+    if "ci_checks" in plan:
+        preview["ci_checks"] = len(plan["ci_checks"])
+    return preview
 
 
 def cli(argv=None):

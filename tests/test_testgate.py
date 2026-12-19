@@ -80,6 +80,8 @@ class TestGate(unittest.TestCase):
 
     def test_parallel_calls_use_real_private_scratch_and_respect_barriers(self):
         self.p["test_policy"] = {"workers": 8, "parallel_groups": [[1, 2], [4, 5]]}
+        if checks._WINDOWS:
+            self.p["test_policy"]["read_only"] = [1, 2, 4, 5]
         self.engine.test = checks.run_test
         rendezvous = Barrier(2, timeout=10)
         completed = set()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batchrelay"
-version = "0.4.0"
+version = "0.5.0"
 description = "Bounded development batches using fresh Codex sessions and GitHub checks"
 requires-python = ">=3.11"
 dependencies = []

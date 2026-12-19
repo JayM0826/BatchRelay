@@ -134,5 +134,6 @@ class Journal:
         with _journal_lock:
             return {k: self.data[k] for k in (
                 "batch", "phase", "base", "head", "issue", "pr", "merged", "deadline", "halt",
-                "pool_limit", "peak_workers", "peak_slots", "turns", "wave"
+                "pool_limit", "peak_workers", "peak_slots", "turns", "wave",
+                "recovery_attempts", "auto_recoveries"
             ) if k in self.data}

@@ -43,7 +43,7 @@ _REQUIRED = {
 _ENUMS = {
     "role": "worker reviewer integrator repair developer",
     "mode": "live production scripted",
-    "scope": "module candidate early",
+    "scope": "module candidate early ci_check",
     "stage": "intake publish pr_wait merge main_wait handover repair draft_retry test_suite review reconcile",
     "event": "push pull_request",
     "result": "pending success failed",
