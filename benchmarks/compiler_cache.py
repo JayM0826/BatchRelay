@@ -1,11 +1,40 @@
 """Measure actual Cargo work across two independent local clones of one trusted commit."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
 from batchrelay import buildcache
+
+
+def _cleanup(folder, windows):
+    # Windows can temporarily hold a newly linked executable open. CPython can
+    # report this as NotADirectoryError while trying to unlink the locked file.
+    for delay in (0, .25, .5, 1, 2, 4, 8):
+        if delay:
+            time.sleep(delay)
+        try:
+            folder.cleanup()
+            return
+        except OSError as exc:
+            if not windows or getattr(exc, "winerror", None) not in (5, 32, 33, 267):
+                raise
+    raise RuntimeError("Compiler benchmark scratch files still in use")
+
+
+@contextmanager
+def _workspace():
+    # Use a short private path for the Windows linker and Cargo artifacts.
+    windows = os.name == "nt"
+    folder = tempfile.TemporaryDirectory(prefix="b" if windows else "relay-compiler-",
+                                         dir=os.getenv("LOCALAPPDATA") if windows else None)
+    try:
+        yield Path(folder.name).resolve()
+    finally:
+        _cleanup(folder, windows)
 
 
 def compare(repo, **options):
@@ -14,12 +43,7 @@ def compare(repo, **options):
     git = shutil.which("git")
     if not git:
         raise RuntimeError("Expected a local Git installation")
-    # Native Windows linkers can exceed MAX_PATH under a descriptive temp
-    # prefix once Cargo appends its generated source and artifact paths.
-    windows = os.name == "nt"
-    with tempfile.TemporaryDirectory(prefix="b" if windows else "relay-compiler-",
-                                     dir=os.getenv("LOCALAPPDATA") if windows else None) as tmp:
-        parent = Path(tmp).resolve()
+    with _workspace() as parent:
         roots = [parent / name for name in ("one", "two")]
         for root in roots:
             buildcache._run([git, "clone", "--local", "--no-hardlinks",
