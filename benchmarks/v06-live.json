@@ -1,0 +1,302 @@
+{
+  "schema": 1,
+  "description": "Live Codex, real local Git and sandbox tests. Offline GitHub stand-in. One pair per fixture. Discard incomplete pairs for timing.",
+  "initial": {
+    "baseline": {
+      "version": "0.5.0",
+      "codex": "0.179.0",
+      "mode": "live-local-git",
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "ok": false,
+      "calls": 6,
+      "writes": 2,
+      "dispatches": 2,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 5,
+      "failed_tests": 0,
+      "peak_workers": 1,
+      "peak_calls": 1,
+      "early_starts": 0,
+      "early_modules": [],
+      "agent_s": 120.800777,
+      "worker_window_s": 205.21853,
+      "active_s": 120.800777,
+      "overlap_s": 0,
+      "avg_workers": 0.588645,
+      "avg_active_workers": 1,
+      "overlap_ratio": 0,
+      "cross_batch_overlap_s": 0,
+      "ahead_s": 0,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        170.013034
+      ],
+      "ci_windows_s": [
+        [
+          166.911621,
+          166.911649
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "a",
+          46.074883,
+          106.751768
+        ],
+        [
+          "b",
+          191.16952,
+          251.293412
+        ]
+      ]
+    },
+    "candidate": {
+      "version": "0.6.0",
+      "codex": "0.179.0",
+      "mode": "live-local-git",
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "ok": true,
+      "adopted": [
+        0,
+        1,
+        1
+      ],
+      "elapsed_s": 338.037427,
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 12,
+      "failed_tests": 0,
+      "peak_workers": 3,
+      "peak_calls": 3,
+      "early_starts": 2,
+      "early_modules": [
+        "b",
+        "c"
+      ],
+      "agent_s": 157.622721,
+      "worker_window_s": 242.356341,
+      "active_s": 84.72432,
+      "overlap_s": 37.473269,
+      "avg_workers": 0.650376,
+      "avg_active_workers": 1.860419,
+      "overlap_ratio": 0.154621,
+      "cross_batch_overlap_s": 37.473269,
+      "ahead_s": 37.485473,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        124.256794,
+        199.667607,
+        337.924926
+      ],
+      "ci_windows_s": [
+        [
+          121.576934,
+          121.576941
+        ],
+        [
+          193.748733,
+          193.748746
+        ],
+        [
+          333.964047,
+          333.964053
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "b",
+          35.489854,
+          70.977653
+        ],
+        [
+          "c",
+          35.502058,
+          72.975327
+        ],
+        [
+          "a",
+          35.552521,
+          74.992372
+        ],
+        [
+          "d",
+          232.624394,
+          277.846195
+        ]
+      ]
+    }
+  },
+  "expanded": {
+    "baseline": {
+      "version": "0.5.0",
+      "codex": "0.179.0",
+      "mode": "live-local-git",
+      "base": "eaafbc8975dc2deb0e92e60b8b5bb219fca06491",
+      "ok": true,
+      "adopted": [
+        0,
+        0,
+        0
+      ],
+      "elapsed_s": 376.442772,
+      "reviews": [
+        "approve",
+        "approve",
+        "approve"
+      ],
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 10,
+      "failed_tests": 0,
+      "peak_workers": 2,
+      "peak_calls": 2,
+      "early_starts": 0,
+      "early_modules": [],
+      "agent_s": 184.972675,
+      "worker_window_s": 299.489826,
+      "active_s": 137.368485,
+      "overlap_s": 47.60419,
+      "avg_workers": 0.617626,
+      "avg_active_workers": 1.346544,
+      "overlap_ratio": 0.158951,
+      "cross_batch_overlap_s": 0,
+      "ahead_s": 0,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        114.618425,
+        245.746204,
+        376.305586
+      ],
+      "ci_windows_s": [
+        [
+          110.572694,
+          110.572704
+        ],
+        [
+          242.708581,
+          242.708587
+        ],
+        [
+          374.024503,
+          374.024508
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "a",
+          21.468986,
+          60.892768
+        ],
+        [
+          "b",
+          144.145115,
+          192.45625
+        ],
+        [
+          "c",
+          271.325245,
+          318.937522
+        ],
+        [
+          "d",
+          271.333332,
+          320.958812
+        ]
+      ]
+    },
+    "candidate": {
+      "version": "0.6.0",
+      "codex": "0.179.0",
+      "mode": "live-local-git",
+      "base": "eaafbc8975dc2deb0e92e60b8b5bb219fca06491",
+      "ok": true,
+      "adopted": [
+        0,
+        1,
+        1
+      ],
+      "elapsed_s": 321.153344,
+      "reviews": [
+        "approve",
+        "approve",
+        "approve"
+      ],
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 12,
+      "failed_tests": 0,
+      "peak_workers": 3,
+      "peak_calls": 3,
+      "early_starts": 2,
+      "early_modules": [
+        "b",
+        "c"
+      ],
+      "agent_s": 163.963332,
+      "worker_window_s": 250.173974,
+      "active_s": 80.421386,
+      "overlap_s": 42.282567,
+      "avg_workers": 0.655397,
+      "avg_active_workers": 2.038803,
+      "overlap_ratio": 0.169013,
+      "cross_batch_overlap_s": 42.282567,
+      "ahead_s": 42.297177,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        113.465778,
+        194.994393,
+        320.968716
+      ],
+      "ci_windows_s": [
+        [
+          109.603978,
+          109.603985
+        ],
+        [
+          192.261991,
+          192.261995
+        ],
+        [
+          317.884124,
+          317.884132
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "c",
+          19.563006,
+          61.860182
+        ],
+        [
+          "b",
+          19.577615,
+          60.871942
+        ],
+        [
+          "a",
+          19.612563,
+          61.862773
+        ],
+        [
+          "d",
+          231.615362,
+          269.73698
+        ]
+      ]
+    }
+  }
+}

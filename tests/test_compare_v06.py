@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from batchrelay.config import parse
 from benchmarks import compare_v06 as ab
+from benchmarks.live_v06 import CHECKS
 from benchmarks.trial import seed
 
 
@@ -95,6 +97,24 @@ class CrossBatchComparison(unittest.TestCase):
         single = ab.summary([runs[0]], "baseline", 1, 8)
         self.assertTrue(single["verified"])
         self.assertNotIn("speedup", single)
+
+    def test_live_checks_reject_missing_helper_and_independent_reimplementation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seed(root, 4, extra_checks=CHECKS)
+            tree = root / "seed"
+
+            def test(index, source, expected):
+                (tree / f"m{index}.py").write_bytes(source)
+                run = subprocess.run([sys.executable, "-S", *ab.TESTS[index-1][1:]], cwd=tree,
+                                     capture_output=True, timeout=30)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                self.assertIn(b"Ran 2 tests", run.stderr)
+
+            test(2, b"def clamp(value): return min(2, max(-2, value))\n", 1)
+            test(2, ab.SOURCES["b"], 0)
+            test(4, b"def clamp(value): return min(4, max(-4, value))\n", 1)
+            test(4, b"import m2\ndef clamp(value): return m2.clamp_to(value, 4)\n", 0)
 
     def test_pinned_archive_rejected_before_import(self):
         buf = io.BytesIO()

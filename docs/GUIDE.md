@@ -2,9 +2,9 @@
 
 [Preview / 预览](#preview) · [Local trial / 本地试跑](#trial) · [GitHub setup / 接入仓库](#configure) · [Run / 运行](#operate) · [Metrics / 指标](#metrics) · [Recovery / 恢复](#recovery)
 
-**Starting with v0.5?** Keep the first preview simple. After the trial, use the [v0.5 examples](V0.5.md) to schedule work as dependencies finish, isolate Windows tests, run extra checks during PR CI, set a recovery budget and measure local Rust cache reuse. The guide also covers GitHub read retries. See the [v0.4 reference](V0.4.md) for shared contracts, early checks, compact context and the one-time base update.
+**New to BatchRelay?** Start with one batch below. For several modular batches, the [v0.6 tutorial](V0.6.md) shows how to preview early work, limit resource use and verify reused changes. The [v0.5 guide](V0.5.md) covers scheduling within a batch, recovery, GitHub reads, sandbox tests and local Rust caching. See [v0.4](V0.4.md) for contracts, early checks, compact context and one-time base reconciliation.
 
-**初次使用 v0.5 时**，请先完成基础预览和试跑。再按 [v0.5 示例](V0.5.md)随依赖完成情况动态派工、隔离 Windows 测试、在等待 PR 验证时运行附加检查、设置恢复预算并测量本地 Rust 编译缓存的复用。指南也说明了 GitHub 读取重试策略。[v0.4 参考](V0.4.md)介绍共享约定、提前检查、紧凑上下文和一次性基线更新。
+**第一次使用 BatchRelay？** 请先按下文试跑一批。准备多批模块化任务时，按 [v0.6 教程](V0.6.md)预览可提前开发的模块，限制资源用量并核验复用的改动。[v0.5 指南](V0.5.md)介绍批内调度、恢复、GitHub 读取、沙箱测试和本地 Rust 缓存。[v0.4 指南](V0.4.md)介绍契约、提前检查、紧凑上下文和一次性基线核对。
 
 **Start offline.** The first two steps use Windows PowerShell, Python 3.11+ and Git. Open PowerShell at the root of a trusted BatchRelay source checkout containing `batchrelay/`, `examples/` and `benchmarks/`. Keep that window open to reuse the variables. No package installation, GitHub login or Codex quota is needed for these steps.
 
@@ -150,7 +150,8 @@ Get-Content -Raw -LiteralPath $plan
 | `modules` | Give each module a unique lowercase ID, goal and paths. Use `depends_on` for prerequisites and `interfaces` for exclusive resources. Shared paths or interfaces serialize writers. / 每项指定唯一小写编号、目标和路径。用 `depends_on` 写明前置模块，用 `interfaces` 标记独占资源。路径或接口重叠会让相关模块依次执行。 |
 | `context` | Put project conventions at the top level and acceptance details on the task. Each worker receives the shared version and filtered summaries of completed prerequisites. Review uses the actual diff and test evidence. / 项目级填写通用约定，任务级填写验收细节。不同会话可读取同一版本及前置模块经过滤的摘要。独立审核以真实差异和测试证据为依据。 |
 | `tests`, `workflows` | Use argument arrays. Module tests run in their clone and again on the integrated candidate. List workflow **filenames** such as `ci.yml`. / 测试按参数数组填写。模块测试会在独立克隆和集成版本各执行一次。工作流填文件名，如 `ci.yml`。 |
-| `pool` | Set `max_agents` from 1 to 8. Check `min_turns` against `max_turns`. CPU, RAM, weights and dependencies affect actual parallelism. Enable `dynamic` with integer 1 when independent work can overlap. / 并发上限设为 1 至 8，核对最低调用次数和预算。实际并发还受 CPU、内存、权重与依赖影响。独立任务可交错执行时，把 `dynamic` 设为整数 1。 |
+| `pool` | Set `max_agents` from 1 to 8 for the run. Check each `min_turns` against its budget. CPU, memory, weights and dependencies affect actual parallelism. Set `dynamic` to integer 1 to overlap eligible waves within a batch. / 每次运行共用 1 至 8 个名额，逐批核对最低调用次数和预算。实际并发还受 CPU、内存、权重与依赖影响。将 `dynamic` 设为整数 1 可在批内跨波次派工。 |
+| `pipeline` | Optional for [modular batches](V0.6.md#policy). Name future roots in `early`, restrict `lookahead` and declare cross-batch prerequisites in `depends_on`. Omit it for sequential batches. / [多批模块化计划](V0.6.md#policy)可选。用 `early` 指定后续批次的根模块，用 `lookahead` 限制提前批数，用 `depends_on` 声明跨批依赖。省略时逐批执行。 |
 | `test_policy` | Combine [read-only checks](V0.5.md#sandbox) with explicitly reviewed parallel groups. Indexing starts at 1 and must work for every batch. / 对已审核的并行组标记[只读检查](V0.5.md#sandbox)。编号从 1 开始，须适用于每一批。 |
 | `ci_checks` | Add [required local checks during PR CI](V0.5.md#ci) as argument arrays. Keep the full candidate suite. / 以参数数组添加[等待 PR 验证期间的必需本地检查](V0.5.md#ci)，保留完整候选测试集。 |
 | `recovery_policy` | Allow [bounded recovery](V0.5.md#resume) before you start. Keep the operator's plan unchanged after a claim. / 启动前设置[有次数上限的恢复策略](V0.5.md#resume)。领取任务后保持计划原文不变。 |
@@ -158,12 +159,12 @@ Get-Content -Raw -LiteralPath $plan
 <a id="operate"></a>
 ## 4. Verify and run · 预检与交付
 
-Review the schedule again. `doctor` contacts GitHub, checks the pinned base, blockers and CI, makes a temporary clone and probes the Codex sandbox. Expect `intake: verified`, `sandbox_probe: passed` and `launched: false`. Write permissions and future CI still need verification in a controlled run.
+Review the schedule again. For a pipeline preview use the same `--through` bound as the planned run. Check each batch's `early_pool` against the authorized work. `doctor` contacts GitHub, checks the pinned base, blockers and CI, makes a temporary clone and probes the Codex sandbox. Expect `intake: verified`, `sandbox_probe: passed` and `launched: false`. Write permissions and future CI still need verification in a controlled run.
 
-再次核对分工。`doctor` 会访问 GitHub，检查固定基线、阻塞项与 CI，临时克隆仓库并探测 Codex 沙箱。预期看到 `intake: verified`、`sandbox_probe: passed` 和 `launched: false`。写权限与后续 CI 还需通过受控试跑验证。
+再次核对分工。流水线预览请使用与实际运行相同的 `--through` 上限，逐批核对 `early_pool` 是否在授权范围内。`doctor` 会访问 GitHub，检查固定基线、阻塞项与 CI，临时克隆仓库并探测 Codex 沙箱。预期看到 `intake: verified`、`sandbox_probe: passed` 和 `launched: false`。写权限与后续 CI 还需通过受控试跑验证。
 
 ```powershell
-python -B -m batchrelay plan "$plan"
+python -B -m batchrelay plan "$plan" --explain --through 1
 if ($LASTEXITCODE -ne 0) { throw "Invalid plan" }
 python -B -m batchrelay doctor "$plan"
 ```
@@ -208,6 +209,10 @@ Open `batch-001/report.html` for the timeline or `history.html` to compare batch
 
 <a id="recovery"></a>
 ## 5. Stop and recover · 停止与恢复
+
+[Pipeline recovery](V0.6.md#recovery) keeps calls and time spent on early work against its destination batch. Only the current process can reuse unconsumed drafts. Preserve early journals and allow enough budget to redo work after a restart.
+
+[跨批次恢复](V0.6.md#recovery)会把提前开发消耗的调用和时间保留在模块所属批次。尚未采用的草稿仅限当前进程复用。保留提前开发日志，并为重启后可能的重做预留预算。
 
 To request a stop, run `python -B -m batchrelay stop "$plan"` in the second window. The stop flag persists. Workers stop at checkpoints. An in-flight GitHub request can finish. After the coordinator exits, use `status` to inspect the phase, then `python -B -m batchrelay clear-stop "$plan"` when ready. Clearing the flag starts no work.
 
