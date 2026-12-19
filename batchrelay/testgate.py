@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from itertools import groupby
 from threading import Event, Lock
 
+from . import checks
 from .config import require
 
 
@@ -15,7 +16,7 @@ def _indices(values):
 
 def validate_policy(value: dict) -> dict:
     """Normalize optional test settings without changing the supplied plan."""
-    require(type(value) is dict and not value.keys() - {"workers", "parallel_groups", "early"},
+    require(type(value) is dict and not value.keys() - {"workers", "parallel_groups", "early", "read_only"},
             "Unsupported test policy")
     workers = value.get("workers", 1)
     require(type(workers) is int and 1 <= workers <= 8, "Expected 1 to 8 test workers")
@@ -27,14 +28,17 @@ def validate_policy(value: dict) -> dict:
         require(len(group) >= 2 and seen.isdisjoint(group),
                 "Parallel test groups must be disjoint and contain at least two tests")
         seen.update(group)
-    return dict(workers=workers, parallel_groups=groups, early=_indices(value.get("early", [])))
+    result = dict(workers=workers, parallel_groups=groups, early=_indices(value.get("early", [])))
+    if "read_only" in value:
+        result["read_only"] = _indices(value["read_only"])
+    return result
 
 
 def validate_groups(policy: dict, count: int) -> dict:
     """Validate against the complete command list for each individual batch."""
     settings = validate_policy(policy)
     require(type(count) is int and count > 0, "Missing candidate tests")
-    for ids in [*settings["parallel_groups"], settings["early"]]:
+    for ids in [*settings["parallel_groups"], settings["early"], settings.get("read_only", [])]:
         require(not ids or ids[-1] <= count, "Test index outside candidate suite")
     return settings
 
@@ -107,6 +111,11 @@ def run_groups(engine, j, repo, commands, *, scope="candidate", attempt=1,
     workers = min(policy["workers"], engine.p.get("pool", {}).get("max_agents", 8), limit)
     require(type(workers) is int and 1 <= workers <= 8, "Invalid test concurrency limit")
     groups = {i: n for n, ids in enumerate(policy["parallel_groups"]) for i in ids}
+    read_only = set(policy.get("read_only", []))
+    if checks._WINDOWS and engine.test is checks.run_test:
+        # Split the native schedule before timing test spans. Never count threads
+        # waiting for the same private-scratch slot as executing in parallel.
+        groups = {i: group for i, group in groups.items() if i in read_only}
     cancelled = Event()
     audit = Lock()
     passed = []
@@ -125,7 +134,9 @@ def run_groups(engine, j, repo, commands, *, scope="candidate", attempt=1,
         with span:
             # run_test creates one private scratch directory per call. Git
             # checks can update the index and must never race one another.
-            engine.test(engine.exe, repo.path, commands[i - 1], check, engine.p["test_seconds"])
+            options = {"read_only": True} if i in read_only else {}
+            engine.test(engine.exe, repo.path, commands[i - 1], check, engine.p["test_seconds"],
+                        **options)
             with audit:
                 repo.assert_clean(head)
                 check()

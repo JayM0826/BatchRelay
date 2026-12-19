@@ -53,27 +53,56 @@ def _disjoint(paths: list[str]) -> None:
              "Overlapping module paths")
 
 
-def integrate(parent: Repo, child: Repo, base: str, head: str, allowed: list[str]) -> str:
+def stage_dependencies(origin, target, root, dependencies, check):
+    """Materialize a private dependency-only baseline, pinning each handoff.
+
+    No worker has run in target yet. Retain the original coordinator as the
+    source of every clone, including multi-parent and transitive snapshots.
+    """
+    # A chain of already-pinned commits needs only one fetch and checkout.
+    # At a fan-in the remaining siblings still require exact delta replay.
+    end, previous = 0, root
+    for _, _, base, tip, _ in dependencies:
+        if base != previous:
+            break
+        previous = tip
+        end += 1
+    revisions = {}
+    if end:
+        _stage_chain(origin, target, root, dependencies[:end], check)
+        revisions.update((name, tip) for name, _, _, tip, _ in dependencies[:end])
+    for name, source, base, tip, allowed in dependencies[end:]:
+        check()
+        revisions[name] = _replay(target, source, base, tip, allowed, origin, root)
+    if revisions:
+        target._run("update-ref", _ref(target.base), target._head, root)
+    return target._head, revisions
+
+
+def integrate(parent: Repo, child: Repo, base: str, head: str, allowed: list[str], *,
+              root: str | None = None) -> str:
     """Replay exactly one scoped change on the coordinator's clean feature tip."""
+    return _replay(parent, child, base, head, allowed, parent, root)
+
+
+def _check_source(parent, child, base, head, origin):
     _separate(parent, child.path)
     _independent(child)
-    _require(child._config and child.base == parent.branch and
-             child.url == parent.path.resolve().as_posix() and child.branch.startswith("module/"),
+    _require(child._config and child.base == origin.branch and
+             child.url == origin.path.resolve().as_posix() and child.branch.startswith("module/"),
              "Unexpected module origin or branch")
-    current = parent._head
-    parent.assert_clean(current)
     child.assert_clean(head)
     _require(child._run("rev-parse", _ref(child.base)) == _sha(base),
              "Module baseline ref changed")
-    if current != base:
-        _require(parent._run("merge-base", base, current) == base,
-                 "Module baseline is not an ancestor")
 
+
+def _fetch(parent, child):
     # Fetch one local ref, without tags, submodules, tracking refs or a merge driver.
     parent._run("-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules",
                 "--", child.path.resolve().as_posix(), _ref(child.branch))
-    _require(parent._run("show", "-s", "--format=%H %P", "FETCH_HEAD") == f"{head} {base}",
-             "Expected one pinned module commit")
+
+
+def _checked_delta(parent, child, base, head, allowed):
     delta = _delta(parent, base, head)
     _require(delta and len(delta) % 2 == 0, "Empty or invalid module change")
     names = delta[1::2]
@@ -84,8 +113,50 @@ def integrate(parent: Repo, child: Repo, base: str, head: str, allowed: list[str
         _safe_path(parent.path, name)
         _require(any(name.startswith(p) if p.endswith("/") else name == p for p in allowed),
                  "Out-of-scope module change")
-    _disjoint(names + (parent.paths(base, current) if current != base else []))
     parent._run("diff", "--check", base, head, "--")
+    return delta
+
+
+def _stage_chain(origin, target, root, chain, check):
+    target.assert_clean(root)
+    for _, source, base, tip, _ in chain:
+        check()
+        _check_source(target, source, base, tip, origin)
+    _fetch(target, chain[-1][1])
+    log = target._run("rev-list", "--parents", f"--max-count={len(chain) + 1}",
+                      _sha(root) + "..FETCH_HEAD")
+    expected = [f"{tip} {base}" for _, _, base, tip, _ in reversed(chain)]
+    _require(log.splitlines() == expected, "Expected pinned dependency chain")
+    names = []
+    for _, source, base, tip, allowed in chain:
+        check()
+        names.extend(_checked_delta(target, source, base, tip, allowed)[1::2])
+    _disjoint(names)
+    head = chain[-1][3]
+    target._run("read-tree", "-m", "-u", root, head)
+    target._run("update-ref", _ref(target.branch), head, root)
+    target._head = head
+    target.assert_clean(head)
+
+
+def _replay(parent, child, base, head, allowed, origin, root):
+    current = parent._head
+    parent.assert_clean(current)
+    _check_source(parent, child, base, head, origin)
+    if current != base and root is None:
+        _require(parent._run("merge-base", base, current) == base,
+                 "Module baseline is not an ancestor")
+    _fetch(parent, child)
+    _require(parent._run("show", "-s", "--format=%H %P", "FETCH_HEAD") == f"{head} {base}",
+             "Expected one pinned module commit")
+    if root is not None:
+        # A dependency-only snapshot omits unrelated work. Its commit may
+        # be off the final first-parent chain. Both tips must descend from
+        # the pinned region root before the exact blob/mode comparison.
+        for revision in {base, current} - {_sha(root)}:
+            parent._run("merge-base", "--is-ancestor", root, revision)
+    delta = _checked_delta(parent, child, base, head, allowed)
+    _disjoint(delta[1::2] + (parent.paths(base, current) if current != base else []))
 
     # --aggressive handles deletion against an unchanged file. --trivial refuses
     # any merge that would need to reconcile file contents.

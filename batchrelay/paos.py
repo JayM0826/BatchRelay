@@ -47,7 +47,9 @@ def workflows(paths: list[str], batch: int | None = None) -> list[str]:
     required = ["ci.yml"]
     if batch == 6 or any(
         p.startswith(("cts/", "distribution/qemu/", "hardware/targets/", "crates/", "pilot/"))
-        or p in {"spec/tests/acceptance.json", "tools/verify_linux_quickstart.py",
+        or p.startswith(".github/actions/paos-input-cache/")
+        or p in {"tools/paos_input_cache.py", "tools/test_paos_input_cache.py",
+                 "spec/tests/acceptance.json", "tools/verify_linux_quickstart.py",
                  ".github/workflows/qemu-boot.yml", "rust-toolchain.toml"}
         or (p.startswith("Cargo.") and "/" not in p) for p in paths
     ):

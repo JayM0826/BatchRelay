@@ -77,8 +77,10 @@ class GitHubTests(unittest.TestCase):
             self.gh.blockers(6)
 
     def test_issue_pull_comment_and_close(self):
-        self.request.side_effect = [{"number": 6}, {"number": 7}, {"id": 8},
-                                    {"number": 6, "state": "closed"}]
+        issue = {"id": 12, "number": 6, "state": "open", "user": {"id": 4},
+                 "repository_url": f"https://api.github.com/repos/{SLUG}"}
+        self.request.side_effect = [issue, {"number": 7}, {"id": 8}, {"id": 4}, issue,
+                                    dict(issue, state="closed")]
         self.assertEqual(self.gh.issue("title", "body"), 6)
         self.assertEqual(self.gh.pull("feature", "title", "body"), 7)
         self.gh.comment(7, "review")
@@ -88,6 +90,8 @@ class GitHubTests(unittest.TestCase):
             call("POST", "pulls", {"title": "title", "body": "body", "head": "feature",
                                    "base": "main"}),
             call("POST", "issues/7/comments", {"body": "review"}),
+            call("GET", "/user"),
+            call("GET", "issues/6"),
             call("PATCH", "issues/6", {"state": "closed"}),
         ])
 

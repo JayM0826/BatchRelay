@@ -84,6 +84,7 @@ _STAGES = {"intake": "Intake · 接单", "publish": "Publish · 发布", "pr_wai
            "repair": "Repair · 返修", "draft_retry": "Retry · 重试", "test_suite": "Suite · 测试集",
            "review": "Review · 审核", "reconcile": "Reconcile base · 基线调整"}
 _SCOPES = {"early": "Early test · 早期测试", "module": "Module test · 模块测试",
+           "ci_check": "PR companion check · 与 PR 并行的检查",
            "candidate": "Candidate test · 候选测试"}
 _WAITS = {"pool": "Pool · 并发限制", "cpu": "CPU · 处理器", "memory": "Memory · 内存",
           "budget": "Budget · 调用配额", "probe": "Probe · 资源探测", "weight": "Weight · 权重",
@@ -95,6 +96,7 @@ _PHASES = {
     "wave_integrated": "集成完成", "checkpoint_reported": "交接已报告", "reported": "已报告",
     "repair_reported": "返修已报告", "candidate": "候选提交", "tested": "已测试",
     "reviewing": "审核", "reviewed": "已审核", "revising": "返修", "publishing": "发布",
+    "pushed": "分支已推送", "requesting_pr": "创建 PR",
     "pr_open": "等待 PR", "merging": "合并", "merged": "合并后核验", "handover": "交接",
     "reconciling": "基线调整", "complete": "完成",
 }

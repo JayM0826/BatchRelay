@@ -2,14 +2,15 @@
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 import json
+import re
 from threading import Event
 import time
 
 from . import context, paos
 from .config import require
 from .context import Context, publishable
-from .graph import ancestors, dispatch_order, schedule, waves
-from .isolation import integrate, module_repo
+from .graph import ancestors, barriers, dispatch_order, schedule, waves
+from .isolation import integrate, module_repo, stage_dependencies
 from .resources import available
 
 
@@ -18,7 +19,8 @@ def _span(j, kind, **fields):
     return recorder.span(kind, **fields) if recorder is not None else nullcontext()
 
 
-def _worker(engine, j, parent, store, module, base, predecessors, cancel):
+def _worker(engine, j, parent, store, module, base, predecessors, cancel, *,
+            wave, directory, inputs):
     started = time.monotonic()
     name = module["id"]
 
@@ -29,10 +31,22 @@ def _worker(engine, j, parent, store, module, base, predecessors, cancel):
     check()
     assignment = store.get("assignment", j.data["assignment_ref"])
     policy = engine.p.get("context_policy", {})
-    receipts = {p: store.get("module-" + p, j.data["receipts"][p]) for p in predecessors}
+    receipts = {p: store.get("module-" + p, j.data["receipts"][p])
+                for p in predecessors if p not in inputs}
+    with _span(j, "prepare", module=name, wave=wave):
+        child = module_repo(parent, directory / name, name, base)
+        if inputs:
+            replay = []
+            for key in predecessors:
+                if key in inputs:
+                    source, ref, allowed = inputs[key]
+                    item = store.get("checked-" + key, ref)
+                    replay.append((key, source, item["base"], item["head"], allowed))
+                    receipts[key] = item
+            base, revisions = stage_dependencies(parent, child, base, replay, check)
+            for key, commit in revisions.items():
+                receipts[key]["integrated"] = commit
     payload = context.worker_payload(assignment, module, base, receipts, policy, paos=engine.is_paos)
-    with _span(j, "prepare", module=name, wave=j.data["wave"]):
-        child = module_repo(parent, j.dir / "modules" / name, name, base)
     check()
     guidance = ""
     if module.get("consumes"):
@@ -85,14 +99,26 @@ class _CapacityLog:
         self.state, self.reading, self.at = state, reading, now
 
 
-def _dispatch(pool, ready, modules, calls, reserve, check, launch, *, metrics=None, wave=1):
-    """Refill on completion or capacity change. Never mutate the parent mid-wave."""
+def _dispatch(pool, ready, modules, calls, reserve, check, launch, *, metrics=None, wave=1,
+              dag=None, levels=None, guard=None):
+    """Refill on completion or capacity change. Never mutate the parent mid-region."""
     pending, active, finished, peak = list(ready), {}, {}, 0
     cancel = Event()
+    waiting = []
+    if dag:
+        names = set(ready)
+        waiting = [name for name in ready if not names.isdisjoint(dag[name])]
+        pending = [name for name in ready if name not in waiting]
+
+    def announce(names):
+        if metrics is not None:
+            for name in names:
+                metrics.emit("ready", module=name, wave=levels[name] if dag else wave,
+                             weight=modules[name].get("weight", 1))
+
+    announce(pending)
     if metrics is not None:
         observations = _CapacityLog(metrics, wave)
-        for name in pending:
-            metrics.emit("ready", module=name, wave=wave, weight=modules[name].get("weight", 1))
     with ThreadPoolExecutor(max_workers=pool["max_agents"]) as workers:
         try:
             while pending or active:
@@ -102,10 +128,13 @@ def _dispatch(pool, ready, modules, calls, reserve, check, launch, *, metrics=No
                     sample = {} if metrics is not None else None
                     capacity = available(pool, weights, calls, reserve, sample=sample)
                     # A slow admission probe may outlive a sibling. Surface any
-                    # failure before spending another turn on the same wave.
-                    for future in active:
-                        if future.done():
-                            future.result()
+                    # failure before spending another turn. Recompute dynamic
+                    # priorities with any newly ready dependents as well.
+                    completed = [future for future in active if future.done()]
+                    for future in completed:
+                        future.result()
+                    if dag and completed:
+                        break
                     name = None
                     if capacity:
                         name = next((m for m in pending if modules[m].get("weight", 1) <= capacity),
@@ -117,16 +146,35 @@ def _dispatch(pool, ready, modules, calls, reserve, check, launch, *, metrics=No
                     if name is None:
                         require(active, "No turn budget left for modules")
                         break
+                    if dag and levels[name] > wave:
+                        wave = levels[name]
+                        guard(wave, list(pending))
+                        # A remote guard can be slow. Sample again before launching.
+                        if metrics is not None:
+                            observations = _CapacityLog(metrics, wave)
+                        continue
                     pending.remove(name)
                     if metrics is not None:
-                        metrics.emit("dispatch", module=name, wave=wave,
+                        metrics.emit("dispatch", module=name, wave=levels[name] if dag else wave,
                                      weight=modules[name].get("weight", 1))
-                    active[workers.submit(launch, name, cancel)] = name
+                    if dag:
+                        inputs = {p: (*finished[p], modules[p]["allowed"])
+                                  for p in ancestors(dag, name) if p in names}
+                        future = workers.submit(launch, name, cancel, inputs)
+                    else:
+                        future = workers.submit(launch, name, cancel)
+                    active[future] = name
                     calls -= 1  # Charge at dispatch, including clones not yet in Engine.turn.
                     peak = max(peak, len(active))
                 done, _ = wait(active, timeout=.5, return_when=FIRST_COMPLETED)
                 for future in done:
                     finished[active.pop(future)] = future.result()
+                if waiting and done:
+                    released = [m for m in waiting if names.intersection(dag[m]) <= finished.keys()]
+                    waiting = [m for m in waiting if m not in released]
+                    announce(released)
+                    pending = dispatch_order(pending + released, modules, pool, dag)
+            require(not waiting, "Unreleased dependency")
         except BaseException:
             cancel.set()
             for future in active:
@@ -146,35 +194,59 @@ def develop_modules(engine, j, repo, task):
     modules = {m["id"]: m for m in task["modules"]}
     reserve = 1 + int(engine.is_paos)
     require(pool["max_turns"] - d["turns"] >= len(modules) + reserve, "Too few worker turns")
-    (j.dir / "modules").mkdir()
-    j.update(dependencies=deps, receipts={}, pool_limit=pool["max_agents"], peak_workers=0)
+    folder = d.get("module_folder", "modules")
+    require(type(folder) is str and re.fullmatch(r"modules(?:-[0-9a-f]{8})?", folder),
+            "Invalid module checkout directory")
+    directory = j.dir / folder
+    directory.mkdir()
+    j.update(dependencies=deps, receipts={}, pool_limit=pool["max_agents"],
+             peak_workers=d.get("peak_workers", 0))
     head, receipts = d["base"], {}
     groups = waves(deps)
-    for wave, ready in enumerate(groups, 1):
+    levels = {key: i for i, group in enumerate(groups, 1) for key in group}
+    start = 0
+    for end in [*barriers(groups, modules, pool), len(groups)]:
+        wave = start + 1
+        dynamic = end > wave
+        region = [key for group in groups[start:end] for key in group]
         engine.guard(j)
         base = head
-        j.mark("module_wave", wave=wave, wave_base=base, ready=ready)
+        j.mark("module_wave", wave=wave, wave_base=base, ready=groups[start])
 
-        def launch(name, cancel):
-            with _span(j, "module", module=name, wave=wave):
-                return _worker(engine, j, repo, store, modules[name], base, ancestors(deps, name), cancel)
+        def guard(level, ready):
+            engine.guard(j)
+            j.update(wave=level, ready=ready)
 
-        pending = dispatch_order(ready, modules, pool, deps)
+        def launch(name, cancel, inputs=None):
+            with _span(j, "module", module=name, wave=levels[name]):
+                child, _, evidence = _worker(
+                    engine, j, repo, store, modules[name], base, ancestors(deps, name), cancel,
+                    wave=levels[name], directory=directory, inputs=inputs or {})
+                if dynamic:
+                    evidence = store.put("checked-" + name, evidence)
+                return child, evidence
+
+        pending = dispatch_order(region, modules, pool, deps)
         results, peak = _dispatch(pool, pending, modules, pool["max_turns"] - d["turns"],
                                   reserve, j.check, launch, metrics=getattr(j, "metrics", None),
-                                  wave=wave)
+                                  wave=wave, dag=deps if dynamic else None, levels=levels, guard=guard)
         engine.guard(j)
         j.mark("integrating", peak_slots=max(peak, d.get("peak_slots", 0)))
-        for name in ready:
+        for name in region:
             j.check()
-            child, tip, evidence = results[name]
-            with _span(j, "integrate", module=name, wave=wave):
-                head = integrate(repo, child, base, tip, modules[name]["allowed"])
+            child, evidence = results[name]
+            if dynamic:
+                evidence = store.get("checked-" + name, evidence)
+            with _span(j, "integrate", module=name, wave=levels[name]):
+                options = {"root": base} if dynamic else {}
+                head = integrate(repo, child, evidence["base"], evidence["head"],
+                                 modules[name]["allowed"], **options)
                 receipts[name] = store.put("module-" + name, evidence | {"integrated": head})
         j.mark("wave_integrated", integrated=head, receipts=dict(receipts))
-        if (any(modules[name].get("acceptance") for name in ready)
-                or wave == len(groups) and engine.p.get("test_policy", {}).get("early")):
-            engine.early(j, repo, task, ready)
+        if (any(modules[name].get("acceptance") for name in region)
+                or end == len(groups) and engine.p.get("test_policy", {}).get("early")):
+            engine.early(j, repo, task, region)
+        start = end
     return head
 
 

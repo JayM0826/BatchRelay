@@ -16,7 +16,7 @@ from .state import Journal, lock
 _PHASES = set("""
     claimed verified opening assigned acknowledging acknowledged revisiting developing
     module_wave integrating wave_integrated checkpoint_reported reported repair_reported
-    candidate tested reviewing reviewed revising publishing pr_open merging merged
+    candidate tested reviewing reviewed revising publishing pushed requesting_pr pr_open merging merged
     reconciling handover complete
 """.split())
 
@@ -165,10 +165,14 @@ def _delivery(events, spans, full):
     # A legacy history has no observations of these features. In particular,
     # missing CI and partial or interrupted telemetry cannot establish zero wait.
     early = [s for s in spans if s.get("scope") == "early"]
+    concurrent = [s for s in spans if s.get("scope") == "ci_check"]
     stages = [s for s in spans if s.get("stage") == "reconcile"]
     reconciled = [e["changed"] for e in events if e["kind"] == "reconcile"]
     return dict(
         module_metrics=_modules(events, spans) if full else None,
+        ci_checks=(dict(passed=sum(s["ok"] for s in concurrent),
+                        failed=sum(not s["ok"] for s in concurrent),
+                        elapsed_s=_duration(concurrent)) if full and concurrent else None),
         early_tests=(dict(passed=sum(s["ok"] for s in early),
                           failed=sum(not s["ok"] for s in early),
                           elapsed_s=_duration(early)) if full and early else None),

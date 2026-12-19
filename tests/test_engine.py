@@ -245,7 +245,9 @@ class EngineTests(unittest.TestCase):
         f.agent.probe.side_effect = AssertionError("handover needs no model")
         f.run(recover=True)
         f.repos[1].verify_merged.assert_called_once_with(MERGE, BASE, HEAD)
-        self.assertEqual(f.api.comment_once.call_args_list, [call(11, body), call(10, body)] * 2)
+        self.assertEqual(f.api.comment_once.call_args_list,
+                         [call(11, body), call(10, body), call(10, body, confirm_only=True)])
+        f.repos[1].recover.assert_called_once_with(f.journal()["branch"], HEAD, merged=(BASE, MERGE))
         f.api.merge.assert_called_once()
         f.api.close.assert_called_once_with(10)
 

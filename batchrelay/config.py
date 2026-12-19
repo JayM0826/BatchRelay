@@ -50,7 +50,8 @@ def parse(path: Path):
     p = json.loads(raw.decode("utf-8-sig"))
     fields = {"repo", "branch", "revision", "first", "tasks", "tests", "workflows", "minutes",
               "adapter", "known_prs", "test_seconds", "ci_minutes", "turn_minutes", "feature_ci",
-              "pool", "context", "context_policy", "test_policy", "reconcile_policy"}
+              "pool", "context", "context_policy", "test_policy", "reconcile_policy",
+              "recovery_policy", "ci_checks"}
     require(isinstance(p, dict) and not p.keys() - fields, "Unsupported plan fields")
     require(re.fullmatch("[0-9a-f]{40}", p["revision"]), "Pin the starting main SHA")
     require(type(p["first"]) is int and 1 <= p["first"] <= 999999, "Invalid batch number")
@@ -84,7 +85,16 @@ def parse(path: Path):
             and all(re.fullmatch(r"[\w.-]+\.ya?ml", w) for w in p["workflows"]),
             "Required Actions workflow filenames missing")
     require(type(p["tests"]) is list and (p["tests"] or adapter == "paos"), "No test gate")
-    for argv in p["tests"]:
+    if "recovery_policy" in p:
+        recovery = p["recovery_policy"]
+        require(type(recovery) is dict and not recovery.keys() - {"attempts", "restart_unpublished"}
+                and type(recovery.get("attempts")) is int and 1 <= recovery["attempts"] <= 3
+                and type(recovery.get("restart_unpublished", False)) is bool,
+                "Require 1–3 recovery attempts and optional boolean restart_unpublished")
+    if "ci_checks" in p:
+        require(type(p["ci_checks"]) is list and 1 <= len(p["ci_checks"]) <= 16,
+                "Expected 1–16 extra sandbox checks during PR CI")
+    for argv in p["tests"] + p.get("ci_checks", []):
         require(type(argv) is list and argv and all(type(s) is str and s and "\0" not in s for s in argv),
                 "Provide trusted test argv arrays")
     for name, default, limit in (("minutes", 90, 720), ("ci_minutes", 20, 120),

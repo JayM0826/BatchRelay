@@ -1,4 +1,4 @@
-# BatchRelay v0.3–v0.4 · Local engineering metrics / 本地研发指标
+# BatchRelay v0.3–v0.5 · Local engineering metrics / 本地研发指标
 
 [Operator guide / 操作指南](GUIDE.md) · [v0.4 policies / v0.4 策略](V0.4.md) · [Benchmarks / 基准测试](../benchmarks/README.md) · [Scheduling / 调度规则](ADR-002.md) · [Security / 安全边界](ADR-001.md)
 
@@ -124,6 +124,30 @@ Use the JSON from `metrics PROFILE`. A module can pass its local checks and stil
 For the first attempt only, CI queue time runs from `created_at` to `run_started_at`. Reruns retain the original creation timestamp, so their queue time is unknown. Execution spans run start to the latest job completion when all required times are usable. `queue_s` and `execution_s` sum observed values across attempts. Overlapping workflows and parallel tests make summed durations unsuitable for measuring wall time. Missing timestamps cannot waive a required check.
 
 CI 排队时间仅在首次尝试时按 `created_at` 至 `run_started_at` 计算。重跑沿用原始创建时间，排队耗时未知。时间戳完整有效时，执行时长从运行开始算到最后一项作业完成。`queue_s` 和 `execution_s` 分别累加有记录的各次耗时。工作流和并行测试的时间可能重叠，不能把累计值当作实际经过时间。时间戳缺失不会免除必需检查。
+
+## v0.5 recovery and overlapping checks / v0.5 恢复与重叠检查
+
+The private batch status counts admitted recoveries in `recovery_attempts`. The subset
+`auto_recoveries` includes same-process retries and automatic startup recovery. These
+are batch attempts, distinct from transport retries or test groups. An interruption
+can leave a charged attempt without a completed interval. Do not subtract stopped
+time when comparing time to delivery.
+
+本地批次状态的 `recovery_attempts` 统计已获准的恢复次数，其中 `auto_recoveries`
+包括进程内自动重试和重启后的自动恢复。两者按批次恢复计数，与网络请求重试、测试组数分开。
+若恢复时再次中断，次数可能已计入而计时区间尚未闭合。比较交付用时应保留停机时间。
+
+`ci_checks` reports passed and failed groups and their total `elapsed_s` for optional
+checks run while waiting for a PR. It is unknown without complete observations.
+The `pr_wait` interval ends when both gates finish. Adding local and remote durations
+would count overlapping seconds twice. For dynamic scheduling, a module's wave
+is its dependency level. Independent levels can overlap. Compare measured worker
+intervals, peak concurrency and the full batch duration on identical graphs.
+
+`ci_checks` 汇总等待 PR 期间执行的附加检查，记录通过数、失败数和耗时 `elapsed_s`。
+观测不完整时保持未知。`pr_wait` 到本地和远端两道检查都结束才停止计时，直接相加会重复计算重叠时间。
+动态调度中的波次表示依赖层级。不同层级的独立任务可以同时运行。请在相同依赖图上比较
+实际工作区间、峰值并发和批次总时长。
 
 ## Compare the same workload / 比较同一任务
 
