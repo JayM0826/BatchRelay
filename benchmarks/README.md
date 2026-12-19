@@ -1,5 +1,7 @@
 # BatchRelay benchmarks / 基准测试
 
+[v0.6 cross-batch measurements / 跨批实测](V06.md) · [v0.5 resilience and cache / 故障恢复和缓存](V05.md)
+
 [Operator guide / 操作指南](../docs/GUIDE.md#trial) · [Delivery policies / 交付策略](../docs/V0.4.md) · [Metrics / 指标](../docs/METRICS.md)
 
 Run from the trusted BatchRelay source root with PowerShell, Python 3.11+ and Git. Both experiments use disposable local Git repositories, real integration and Python tests. GitHub publication and remote CI are simulated. Keep output paths outside checkouts and protect exported reports.

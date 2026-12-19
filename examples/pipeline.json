@@ -1,0 +1,87 @@
+{
+  "repo": "example-owner/example-python-project",
+  "branch": "main",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "first": 1,
+  "adapter": "generic",
+  "context": "Build a pure Python 3.11 duration formatter using only the standard library. Input is a nonnegative integer count of minutes. Each helper must work without importing any other module in this project. Write unittest tests using the named files.",
+  "pool": {
+    "max_agents": 4,
+    "max_turns": 10,
+    "max_revisions": 1
+  },
+  "pipeline": {
+    "lookahead": 2,
+    "early": ["2:minutes", "3:label"],
+    "depends_on": {
+      "3:report": ["1:hours", "2:minutes"]
+    }
+  },
+  "tasks": [
+    {
+      "goal": "Compute whole hours from elapsed minutes.",
+      "allowed": ["whole_hours.py", "tests/test_hours.py"],
+      "modules": [
+        {
+          "id": "hours",
+          "goal": "Implement whole_hours.hours(total) as integer division by 60. Test 0, 59, 60 and 125.",
+          "allowed": ["whole_hours.py", "tests/test_hours.py"],
+          "interfaces": ["duration.hours"],
+          "tests": [
+            ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_hours.py"]
+          ]
+        }
+      ]
+    },
+    {
+      "goal": "Compute the remaining minutes independently of the hours helper.",
+      "allowed": ["minute_part.py", "tests/test_minutes.py"],
+      "modules": [
+        {
+          "id": "minutes",
+          "goal": "Implement minute_part.minutes(total) as the remainder after division by 60. Test 0, 59, 60 and 125.",
+          "allowed": ["minute_part.py", "tests/test_minutes.py"],
+          "interfaces": ["duration.minutes"],
+          "tests": [
+            ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_minutes.py"]
+          ]
+        }
+      ]
+    },
+    {
+      "goal": "Compose the helpers to format elapsed minutes as hours and minutes.",
+      "allowed": ["duration_label.py", "duration_report.py", "tests/test_label.py", "tests/test_report.py"],
+      "contracts": {
+        "duration-v1": "duration_label.label(hours, minutes) returns '<hours> h <minutes> min'. Hours have no padding. Minutes always use two digits. Examples: '0 h 00 min', '2 h 05 min'."
+      },
+      "modules": [
+        {
+          "id": "label",
+          "goal": "Implement the label helper using only its two integer arguments. Test 0 h 00 min and 2 h 05 min.",
+          "allowed": ["duration_label.py", "tests/test_label.py"],
+          "consumes": ["duration-v1"],
+          "tests": [
+            ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_label.py"]
+          ]
+        },
+        {
+          "id": "report",
+          "goal": "Implement duration_report.report(total) by calling whole_hours.hours(total), minute_part.minutes(total) and duration_label.label(hours, minutes). Test 0, 59, 60 and 125.",
+          "allowed": ["duration_report.py", "tests/test_report.py"],
+          "depends_on": ["label"],
+          "consumes": ["duration-v1"],
+          "tests": [
+            ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_report.py"]
+          ],
+          "acceptance": [
+            ["python", "-B", "-c", "from duration_report import report; assert report(125) == '2 h 05 min'"]
+          ]
+        }
+      ]
+    }
+  ],
+  "tests": [
+    ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]
+  ],
+  "workflows": ["ci.yml"]
+}

@@ -8,7 +8,7 @@ import sys
 from . import __version__, history
 from .analysis import analyze
 from .config import require
-from .events import Recorder, read_events
+from .events import Recorder, _valid as _valid_event, read_events
 from .graph import waves
 from .state import Journal, lock
 
@@ -21,12 +21,42 @@ _PHASES = set("""
 """.split())
 
 
-def _count(n):
-    return n if type(n) is int and 0 <= n < 2**63 else None
+def _count(n, maximum=2**63 - 1):
+    return n if type(n) is int and 0 <= n <= maximum else None
 
 
 def _seconds(n):
     return type(n) in (int, float) and 0 <= n < 10**12 and math.isfinite(n)
+
+
+def _pipeline(data, turns):
+    """Only aggregate the local journal. Early work lives in separate logs."""
+    record = data.get("pipeline")
+    if type(record) is not dict:
+        return None
+    # At most one early call per local module and 720 minutes per batch.
+    deps = data.get("dependencies")
+    early = _count(record.get("early_turns"), len(deps) if deps is not None else 32)
+    if early is not None and turns is not None and early > turns:
+        early = None
+    names = record.get("adopted")
+    adopted = None
+    if (type(names) is list and len(names) <= 32
+            and (early is None or len(names) <= early)
+            and all(_valid_event("ready", {"module": name}, False)
+                    and (deps is None or name in deps) for name in names)
+            and len(set(names)) == len(names)):
+        adopted = len(names)
+    active = record.get("early_s")
+    overlap = record.get("overlap_s")
+    if not _seconds(active) or active > 720 * 60:
+        active = None
+    if not _seconds(overlap) or overlap > (active if active is not None else 720 * 60):
+        overlap = None
+    # A launch window covers at most seven future batches of 32 modules.
+    return dict(early_turns=early, adopted=adopted, early_s=active, overlap_s=overlap,
+                started=_count(record.get("started"), 7 * 32),
+                peak_slots=_count(record.get("peak_slots"), 8))
 
 
 def _phases(data):
@@ -197,6 +227,8 @@ def snapshot(j, *, recorded=True):
     legacy = not events and "metrics_schema" not in d
     status = "complete" if d["phase"] == "complete" else "halted" if d.get("halt") else "incomplete"
     turns = _count(d.get("turns", 0 if runs and not runs[0].get("recovery") else None))
+    pipeline = _pipeline(d, turns)
+    early = pipeline["early_turns"] if pipeline else 0
     if status == "halted" and runs and (not stops or runs[-1]["seq"] > stops[-1]["seq"]):
         # The last halt stays in the durable journal during recovery.
         status = "incomplete"
@@ -205,7 +237,8 @@ def snapshot(j, *, recorded=True):
                 and [e["kind"] for e in events if e["kind"] in ("run", "stop")]
                 == ["run", "stop"] * len(runs)
                 and stops[-1].get("ok") == (status == "complete")
-                and sum(e["kind"] == "turn_start" for e in events) == turns)
+                and early is not None
+                and sum(e["kind"] == "turn_start" for e in events) + early == turns)
     coverage = "legacy" if legacy else "full" if full else "partial"
     elapsed, phases = _phases(d)
     if status == "incomplete":
@@ -240,11 +273,15 @@ def snapshot(j, *, recorded=True):
         sessions=len(d.get("sessions", {})), turns=turns,
         repairs=len(d.get("revisions", [])), recovery_count=len(runs) - 1 if full else None,
         concurrency=concurrency if full else None, quality=_quality(d, events, spans, full),
-        usage=(_usage(events, turns) if full else _usage([], None) | {"reported_turns": None}),
+        # Early calls are charged to this batch but their usage is not observed here.
+        usage=(_usage(events, None if early else turns) if full
+               else _usage([], None) | {"reported_turns": None}),
         scheduling=schedule,
         stop_reason=stops[-1].get("reason") if full else None,
         **_delivery(events, spans, full),
     )
+    if pipeline is not None:
+        summary["pipeline"] = pipeline
     timeline.update(schema=1, batch=j.n, coverage=coverage, scheduling=schedule)
     return summary, timeline
 

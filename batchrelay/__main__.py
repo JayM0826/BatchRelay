@@ -39,10 +39,35 @@ else:
 """
 
 
-def _preview(plan, explain=False):
+def _pipeline_preview(plan, batches, through):
+    """Show the authorized graph and potential background work, not live admissions."""
+    from .pipeline_graph import preview
+
+    policy = plan["pipeline"]
+    dependencies, pools = preview(plan, through)
+    # Cross-batch edges only point backwards. The authorized prefix is closed
+    # under prerequisites, even when the full plan has additional batches.
+    graph = {key: refs for key, refs in dependencies.items()
+             if int(key.partition(":")[0]) <= through}
+    for row in batches:
+        row["early_pool"] = [f"{target}:{module['id']}" for target, module in pools[row["batch"]]]
+    return {"lookahead": policy["lookahead"], "through": through,
+            "early": [key for key in policy["early"] if key in graph],
+            "dependencies": graph}
+
+
+def _preview(plan, explain=False, through=None):
     """Project only IDs and scheduling decisions, never the underlying task text."""
+    tasks = plan["tasks"]
+    if "pipeline" in plan:
+        first = plan["first"]
+        if through is None:
+            through = first + len(tasks) - 1
+        require(type(through) is int and first <= through < first + len(tasks),
+                "Outside configured range")
+        tasks = tasks[:through - first + 1]
     batches = []
-    for n, task in enumerate(plan["tasks"], plan["first"]):
+    for n, task in enumerate(tasks, plan["first"]):
         modules = task.get("modules", [])
         deps = schedule(modules) if modules else {}
         batches.append({
@@ -61,6 +86,8 @@ def _preview(plan, explain=False):
         if "reconcile_policy" in plan:
             batches[-1]["turns_with_reconciliation"] = batches[-1]["min_turns"] + 2
     preview = {"launched": False, "pool": plan.get("pool"), "batches": batches}
+    if "pipeline" in plan:
+        preview["pipeline"] = _pipeline_preview(plan, batches, through)
     if "recovery_policy" in plan:
         preview["recovery_policy"] = plan["recovery_policy"]
     if "ci_checks" in plan:
@@ -91,7 +118,7 @@ def cli(argv=None):
         parser.error("--through does not apply to local reports")
     plan = parse(args.profile)
     if args.command == "plan":
-        print(json.dumps(_preview(plan, args.explain), indent=2))
+        print(json.dumps(_preview(plan, args.explain, args.through), indent=2))
         return
     repo, first = plan["repo"], plan["first"]
     api = GitHub(repo, plan["branch"], plan["known_prs"])

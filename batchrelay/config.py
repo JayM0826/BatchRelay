@@ -47,11 +47,21 @@ def parse(path: Path):
             "Keep trusted plans outside all Git checkouts")
     raw = path.read_bytes()
     require(len(raw) <= 100000, "Plan too large")
-    p = json.loads(raw.decode("utf-8-sig"))
+    # Reject ambiguous launch grants even when a later duplicate key would
+    # hide an earlier one. Keep existing non-pipeline plans unchanged.
+    duplicate = False
+
+    def record(pairs):
+        nonlocal duplicate
+        obj = dict(pairs)
+        duplicate |= len(obj) != len(pairs)
+        return obj
+
+    p = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=record)
     fields = {"repo", "branch", "revision", "first", "tasks", "tests", "workflows", "minutes",
               "adapter", "known_prs", "test_seconds", "ci_minutes", "turn_minutes", "feature_ci",
               "pool", "context", "context_policy", "test_policy", "reconcile_policy",
-              "recovery_policy", "ci_checks"}
+              "recovery_policy", "ci_checks", "pipeline"}
     require(isinstance(p, dict) and not p.keys() - fields, "Unsupported plan fields")
     require(re.fullmatch("[0-9a-f]{40}", p["revision"]), "Pin the starting main SHA")
     require(type(p["first"]) is int and 1 <= p["first"] <= 999999, "Invalid batch number")
@@ -81,6 +91,10 @@ def parse(path: Path):
         for task in p["tasks"]:
             require(all(name in task["allowed"] for name in CHECKPOINTS),
                     "Each PAOS task must explicitly allow all three checkpoint files")
+    if "pipeline" in p:
+        from .pipeline_graph import dependencies
+        require(not duplicate, "Duplicate key in pipeline plan")
+        dependencies(p)
     require(type(p["workflows"]) is list and p["workflows"]
             and all(re.fullmatch(r"[\w.-]+\.ya?ml", w) for w in p["workflows"]),
             "Required Actions workflow filenames missing")

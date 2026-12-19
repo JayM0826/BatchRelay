@@ -8,15 +8,18 @@ BatchRelay is a Windows command-line tool for maintainers of trusted GitHub repo
 
 Use it when you can split a change across files and test the parts independently. Declare prerequisites in `depends_on` and exclusive interfaces in `interfaces` under `tasks[].modules`. For a tightly coupled change, use the [single-writer plan](examples/python.json).
 
-**New in v0.5** · [Upgrade and examples](docs/V0.5.md) · [Compare v0.4 with v0.5](benchmarks/V05.md)
+**New in v0.6 · Cross-batch scheduling** · [Three-batch tutorial](docs/V0.6.md) · [Example plan](examples/pipeline.json) · [Measurements](benchmarks/V06.md)
 
-- **Resume an interrupted batch.** Set a retry budget in the plan. BatchRelay checks the journal, Git and GitHub before continuing. Uncertain writes require evidence.
-- **Isolate Windows tests.** BatchRelay runs tests that need writable temporary storage one at a time on Windows. Declare reviewed read-only checks separately so they can run together.
-- **Handle transient GitHub failures.** Short backoffs cover selected read failures. The transport never automatically repeats a write.
-- **Reuse compiled Rust dependencies.** Run the optional local Cargo cache tool on a trusted, pinned checkout. Measure fresh and rebuilt artifacts separately.
-- **Use idle slots.** Start a dependent module when its prerequisites pass, even while unrelated work continues. Run extra local checks during PR CI without starting a second batch.
+While batch 1 goes through testing and review, a worker can prepare an independent helper for batch 2. Delivery stays in order. Enable `pipeline` in a trusted modular plan to use six related capabilities.
 
-Keep the [v0.4 delivery policies](docs/V0.4.md) for shared contracts, early tests, compact handoffs and base reconciliation. Existing plans can adopt the v0.5 options individually. See [what changes by default](docs/V0.5.md#upgrade) before upgrading.
+- **One task pool.** Share available slots across the authorized batches in one run.
+- **A dependency graph across batches.** Declare prerequisites by batch and module. Shared files and exclusive interfaces add dependencies automatically.
+- **Early scheduling.** Name independent modules that may start before their batch. Limit how many batches ahead the coordinator can look.
+- **Overlap development with verification.** Prepare later work during current tests, review or CI. Each batch still needs its own complete checks and approval.
+- **Synchronize workspaces.** Check for conflicts, replay the change in a fresh clone on the new base and retest before integration.
+- **Allocate resources dynamically.** Give current work priority. Share the 1–8 agent limit and apply module weights, CPU and memory checks.
+
+Without `pipeline`, batches run sequentially. Keep using [v0.5 policies](docs/V0.5.md) for scheduling within a batch, recovery, tests and compiler caching, and [v0.4 policies](docs/V0.4.md) for contracts, context and base reconciliation.
 
 ## Preview your first batch offline
 
@@ -42,15 +45,16 @@ labels  ─┘
 
 ## How a batch reaches GitHub
 
-1. **Pin the assignment.** A fresh session acknowledges the exact starting revision and task. A plan can authorize 1–8 sequential batches, each with up to 32 modules.
-2. **Develop in separate clones.** Each module gets a fresh session, its own local Git clone and a list of allowed paths. Shared paths or named interfaces serialize writers. A failed module stops active peers at their next checkpoint.
+1. **Pin the assignment.** A fresh session acknowledges the exact starting revision and task at formal intake. A plan can authorize 1–8 ordered batches, each with up to 32 modules.
+2. **Develop in separate clones.** Each module gets a fresh session, its own local Git clone and a list of allowed paths. Shared paths or named interfaces serialize writers. A foreground module failure stops its active peers in the same dispatch group at their next checkpoint. A failed early draft blocks its target batch at intake. The preceding batch can still finish.
 3. **Share context across sessions.** Workers receive versioned project and batch instructions plus compact findings from completed prerequisites. SHA-256 references identify each version outside the checkouts. Workers can reuse the same context without copying chat histories or session IDs. Context cannot grant write access.
 4. **Review the combined change.** The coordinator checks Git changes against the plan and reruns the full suite, including module tests. An independent read-only reviewer inspects the actual diff and test evidence for that commit. Optional repairs use a fresh writer, repeat the tests and require the original reviewer to approve the new revision.
 5. **Verify the merge.** The coordinator pushes the approved candidate, opens one PR, checks Actions and verifies the proposed merge. After merging, it verifies the parents, file tree and base-branch CI before handing the merged SHA to the next authorized batch. Intermediate and rejected commits stay local.
 
 | Plan setting | Default | What it controls |
 | --- | ---: | --- |
-| `pool.max_agents` | 4 | 1–8 concurrent module workers. Dependencies, weights, CPU and available RAM can lower actual concurrency. |
+| `pool.max_agents` | 4 | Share 1–8 agent slots across the run. At 1, all work waits for its own batch. |
+| `pipeline` | Off | [Authorize specific modules](docs/V0.6.md#policy) up to 7 batches ahead, bounded by `--through`. |
 | `pool.dynamic` | 0 | Set to 1 to [dispatch ready modules](docs/V0.5.md#schedule) across eligible waves. |
 | `pool.max_turns` | 64 | 1–256 Codex calls per batch, including acknowledgement, reviews and repairs. |
 | `pool.max_revisions` | 0 | 0–3 automatic repairs after a valid rejection. The example allows one. |
@@ -113,5 +117,6 @@ python -B -m batchrelay run $plan --through 1
 - `stop PLAN` persists a stop request. Children stop at checkpoints. In-flight GitHub operations can finish. `clear-stop PLAN` clears the flag only when idle.
 - Use the [recovery guide](docs/V0.5.md#resume) to choose between `recover PLAN --through N` and bounded automatic recovery. Keep the exact plan bytes, private journal, clones and source branch until handover finishes. A candidate retry still requires the complete test suite and independent review.
 - Completed batches are skipped. A changed plan, expired deadline, unsafe edit or unresolved remote write stops progression. Investigate the recorded state before authorizing a new batch number and baseline.
+- [Early work](docs/V0.6.md#recovery) counts against its destination batch. A process restart discards unconsumed results and preserves the calls already spent.
 
 Run `python -B -m unittest discover -s tests` for the offline suite. The optional PAOS adapter adds local simulation limits, a pinned brief generator, bilingual checkpoints, six baseline checks and path-based QEMU and Micro workflows. Review generator changes before use.

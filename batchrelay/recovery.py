@@ -6,7 +6,7 @@ import re
 from threading import Event
 import uuid
 
-from . import paos
+from . import paos, pipeline
 from .config import min_turns, require
 from .context import Context
 
@@ -56,7 +56,7 @@ def wait_for_pr(engine, j, repo, ready):
     def run():
         for i, argv in enumerate(commands, 1):
             check()
-            with j.metrics.span("test", scope="ci_check", group=i):
+            with pipeline.slot(engine, check), j.metrics.span("test", scope="ci_check", group=i):
                 engine.test(engine.exe, repo.path, argv, check, engine.p["test_seconds"])
                 repo.assert_clean(head)
                 check()
@@ -197,6 +197,8 @@ def resume(engine, j, task):
         require(reference.remote_tip(branch) is None, "Feature already published")
         if "pool" in engine.p:
             need = min_turns(task, paos=engine.is_paos)
+            if ahead := pipeline.active(engine):
+                need -= ahead.credit(j.n)
             require(d.get("turns", 0) + need <= engine.p["pool"]["max_turns"],
                     "Insufficient budget for a fresh draft")
         reference.start(branch)

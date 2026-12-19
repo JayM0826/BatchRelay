@@ -1,0 +1,612 @@
+{
+  "schema": 1,
+  "mode": "scripted",
+  "baseline_revision": "a7831da1f6a49ef1aa95460802afb7f86b7dec39",
+  "arm": "both",
+  "agents": 8,
+  "delay_s": 12,
+  "ci_delay_s": 1,
+  "repeat": 3,
+  "batches": 3,
+  "modules": 4,
+  "design": {
+    "real": "Engine.run(3), isolated Git scopes, local unittest processes, push, merge, journal, handover",
+    "scripted": "Agent edits, ACK, reviewer, GitHub and CI. No model or network.",
+    "graph": "1:a, 2:b, 3:c+d. d requires delivered b. Workers a,b,c wait delay_s, d waits 0.25 times delay_s. One PR wait per batch.",
+    "clock": "Engine.run only. Excludes seeding, interpreter startup and post-run audit.",
+    "window": "First to last writer call across three batches, including idle gaps.",
+    "overlap": "Wall union with >=2 writers. cross_batch_overlap_s requires different owner batches. ci_overlap_s intersects writers and PR waits.",
+    "ahead_s": "Wall union of future writers before previous issue close in handover.",
+    "limits": "CPU/memory probes disabled. No live model, sandbox or CI speed claims."
+  },
+  "source_sha256": {
+    "baseline": "b19b5fa5d4990ac267813f400d73a1b38fe9524bb1c6bee43944a78aaad107b7",
+    "candidate": "81f6cfed68f79873814a7f776633fd4bd5d41752cf86cc5c6d0d9ed9a7952685"
+  },
+  "runs": [
+    {
+      "sample": 1,
+      "arm": "baseline",
+      "version": "0.5.0",
+      "ok": true,
+      "delivered": true,
+      "elapsed_s": 66.981285,
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 10,
+      "failed_tests": 0,
+      "peak_workers": 2,
+      "peak_calls": 2,
+      "early_starts": 0,
+      "early_modules": [],
+      "agent_s": 39.056996,
+      "worker_window_s": 55.421402,
+      "active_s": 36.040369,
+      "overlap_s": 3.016627,
+      "avg_workers": 0.704728,
+      "avg_active_workers": 1.083701,
+      "overlap_ratio": 0.054431,
+      "cross_batch_overlap_s": 0,
+      "ahead_s": 0,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        23.834007,
+        44.822243,
+        66.890278
+      ],
+      "ci_windows_s": [
+        [
+          20.691254,
+          21.691538
+        ],
+        [
+          41.957616,
+          42.95852
+        ],
+        [
+          63.772361,
+          64.772618
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "a",
+          3.595194,
+          15.606332
+        ],
+        [
+          "b",
+          26.264602,
+          38.278325
+        ],
+        [
+          "c",
+          47.001089,
+          59.016596
+        ],
+        [
+          "d",
+          47.007266,
+          50.023893
+        ]
+      ],
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "trees": [
+        "efc0cfe40f7bae6069e993d85cf48a8fb4143bb9",
+        "053dd28d30b6ce79f3101c242ad3da10d01a0ccc",
+        "444544e70f42b112342cf81700e41768584bd09d"
+      ],
+      "gates": [
+        1,
+        2,
+        3
+      ],
+      "output_sha256": "cf23b1703035aed20048b567eb3b8484d2e7aae465b462f1d74cdcc76a312db9",
+      "adopted": 0,
+      "adopted_modules": []
+    },
+    {
+      "sample": 1,
+      "arm": "candidate",
+      "version": "0.6.0",
+      "ok": true,
+      "delivered": true,
+      "elapsed_s": 55.798402,
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 12,
+      "failed_tests": 0,
+      "peak_workers": 3,
+      "peak_calls": 3,
+      "early_starts": 2,
+      "early_modules": [
+        "b",
+        "c"
+      ],
+      "agent_s": 39.077261,
+      "worker_window_s": 41.205394,
+      "active_s": 15.071153,
+      "overlap_s": 12.025543,
+      "avg_workers": 0.948353,
+      "avg_active_workers": 2.592851,
+      "overlap_ratio": 0.291844,
+      "cross_batch_overlap_s": 12.025543,
+      "ahead_s": 12.038079,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        25.665251,
+        39.009358,
+        55.694997
+      ],
+      "ci_windows_s": [
+        [
+          20.554031,
+          21.554098
+        ],
+        [
+          35.669247,
+          36.669331
+        ],
+        [
+          52.17009,
+          53.170576
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "b",
+          3.7339,
+          15.758732
+        ],
+        [
+          "c",
+          3.746436,
+          15.771979
+        ],
+        [
+          "a",
+          3.778167,
+          15.789655
+        ],
+        [
+          "d",
+          41.923895,
+          44.939294
+        ]
+      ],
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "trees": [
+        "efc0cfe40f7bae6069e993d85cf48a8fb4143bb9",
+        "053dd28d30b6ce79f3101c242ad3da10d01a0ccc",
+        "444544e70f42b112342cf81700e41768584bd09d"
+      ],
+      "gates": [
+        1,
+        2,
+        3
+      ],
+      "output_sha256": "cf23b1703035aed20048b567eb3b8484d2e7aae465b462f1d74cdcc76a312db9",
+      "adopted": 2,
+      "adopted_modules": [
+        "b",
+        "c"
+      ]
+    },
+    {
+      "sample": 2,
+      "arm": "candidate",
+      "version": "0.6.0",
+      "ok": true,
+      "delivered": true,
+      "elapsed_s": 50.096235,
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 12,
+      "failed_tests": 0,
+      "peak_workers": 3,
+      "peak_calls": 3,
+      "early_starts": 2,
+      "early_modules": [
+        "b",
+        "c"
+      ],
+      "agent_s": 39.09991,
+      "worker_window_s": 37.271251,
+      "active_s": 15.088966,
+      "overlap_s": 12.036694,
+      "avg_workers": 1.049064,
+      "avg_active_workers": 2.591292,
+      "overlap_ratio": 0.322948,
+      "cross_batch_overlap_s": 12.036694,
+      "ahead_s": 12.046086,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        23.533395,
+        35.52151,
+        49.973104
+      ],
+      "ci_windows_s": [
+        [
+          20.735935,
+          21.736294
+        ],
+        [
+          32.057758,
+          33.058236
+        ],
+        [
+          46.190095,
+          47.190393
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "b",
+          3.860649,
+          15.889672
+        ],
+        [
+          "c",
+          3.87004,
+          15.906734
+        ],
+        [
+          "a",
+          3.915422,
+          15.930481
+        ],
+        [
+          "d",
+          38.112766,
+          41.131899
+        ]
+      ],
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "trees": [
+        "efc0cfe40f7bae6069e993d85cf48a8fb4143bb9",
+        "053dd28d30b6ce79f3101c242ad3da10d01a0ccc",
+        "444544e70f42b112342cf81700e41768584bd09d"
+      ],
+      "gates": [
+        1,
+        2,
+        3
+      ],
+      "output_sha256": "cf23b1703035aed20048b567eb3b8484d2e7aae465b462f1d74cdcc76a312db9",
+      "adopted": 2,
+      "adopted_modules": [
+        "b",
+        "c"
+      ]
+    },
+    {
+      "sample": 2,
+      "arm": "baseline",
+      "version": "0.5.0",
+      "ok": true,
+      "delivered": true,
+      "elapsed_s": 66.740997,
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 10,
+      "failed_tests": 0,
+      "peak_workers": 2,
+      "peak_calls": 2,
+      "early_starts": 0,
+      "early_modules": [],
+      "agent_s": 39.039184,
+      "worker_window_s": 55.375829,
+      "active_s": 36.028391,
+      "overlap_s": 3.010793,
+      "avg_workers": 0.704986,
+      "avg_active_workers": 1.083567,
+      "overlap_ratio": 0.05437,
+      "cross_batch_overlap_s": 0,
+      "ahead_s": 0,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        21.878176,
+        43.288615,
+        66.653492
+      ],
+      "ci_windows_s": [
+        [
+          18.488406,
+          19.488659
+        ],
+        [
+          40.33884,
+          41.33909
+        ],
+        [
+          63.65994,
+          64.660007
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "a",
+          2.301487,
+          14.309886
+        ],
+        [
+          "b",
+          24.638501,
+          36.647929
+        ],
+        [
+          "c",
+          45.666751,
+          57.677317
+        ],
+        [
+          "d",
+          45.687622,
+          48.698415
+        ]
+      ],
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "trees": [
+        "efc0cfe40f7bae6069e993d85cf48a8fb4143bb9",
+        "053dd28d30b6ce79f3101c242ad3da10d01a0ccc",
+        "444544e70f42b112342cf81700e41768584bd09d"
+      ],
+      "gates": [
+        1,
+        2,
+        3
+      ],
+      "output_sha256": "cf23b1703035aed20048b567eb3b8484d2e7aae465b462f1d74cdcc76a312db9",
+      "adopted": 0,
+      "adopted_modules": []
+    },
+    {
+      "sample": 3,
+      "arm": "baseline",
+      "version": "0.5.0",
+      "ok": true,
+      "delivered": true,
+      "elapsed_s": 63.016998,
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 10,
+      "failed_tests": 0,
+      "peak_workers": 2,
+      "peak_calls": 2,
+      "early_starts": 0,
+      "early_modules": [],
+      "agent_s": 39.0489,
+      "worker_window_s": 52.914751,
+      "active_s": 36.034531,
+      "overlap_s": 3.014369,
+      "avg_workers": 0.737959,
+      "avg_active_workers": 1.083652,
+      "overlap_ratio": 0.056967,
+      "cross_batch_overlap_s": 0,
+      "ahead_s": 0,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        20.944435,
+        41.321641,
+        62.917219
+      ],
+      "ci_windows_s": [
+        [
+          18.104228,
+          19.104536
+        ],
+        [
+          38.573965,
+          39.574069
+        ],
+        [
+          60.134324,
+          61.134721
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "a",
+          2.445136,
+          14.453074
+        ],
+        [
+          "b",
+          22.860066,
+          34.868382
+        ],
+        [
+          "c",
+          43.341609,
+          55.359887
+        ],
+        [
+          "d",
+          43.351962,
+          46.366331
+        ]
+      ],
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "trees": [
+        "efc0cfe40f7bae6069e993d85cf48a8fb4143bb9",
+        "053dd28d30b6ce79f3101c242ad3da10d01a0ccc",
+        "444544e70f42b112342cf81700e41768584bd09d"
+      ],
+      "gates": [
+        1,
+        2,
+        3
+      ],
+      "output_sha256": "cf23b1703035aed20048b567eb3b8484d2e7aae465b462f1d74cdcc76a312db9",
+      "adopted": 0,
+      "adopted_modules": []
+    },
+    {
+      "sample": 3,
+      "arm": "candidate",
+      "version": "0.6.0",
+      "ok": true,
+      "delivered": true,
+      "elapsed_s": 47.096213,
+      "calls": 10,
+      "writes": 4,
+      "dispatches": 4,
+      "duplicate_writes": 0,
+      "duplicate_dispatches": 0,
+      "failed_calls": 0,
+      "test_runs": 12,
+      "failed_tests": 0,
+      "peak_workers": 3,
+      "peak_calls": 3,
+      "early_starts": 2,
+      "early_modules": [
+        "b",
+        "c"
+      ],
+      "agent_s": 39.075023,
+      "worker_window_s": 35.362737,
+      "active_s": 15.066877,
+      "overlap_s": 12.02753,
+      "avg_workers": 1.104977,
+      "avg_active_workers": 2.593439,
+      "overlap_ratio": 0.340119,
+      "cross_batch_overlap_s": 12.02753,
+      "ahead_s": 12.036623,
+      "ci_overlap_s": 0,
+      "handover_s": [
+        21.847661,
+        32.655253,
+        47.011557
+      ],
+      "ci_windows_s": [
+        [
+          18.653317,
+          19.65338
+        ],
+        [
+          29.256251,
+          30.257281
+        ],
+        [
+          44.055825,
+          45.055908
+        ]
+      ],
+      "worker_windows_s": [
+        [
+          "b",
+          2.838698,
+          14.861143
+        ],
+        [
+          "c",
+          2.847792,
+          14.875321
+        ],
+        [
+          "a",
+          2.880527,
+          14.890271
+        ],
+        [
+          "d",
+          35.186131,
+          38.201436
+        ]
+      ],
+      "base": "f6561c60b006bc4d423cb03971112f79f3c9d3f6",
+      "trees": [
+        "efc0cfe40f7bae6069e993d85cf48a8fb4143bb9",
+        "053dd28d30b6ce79f3101c242ad3da10d01a0ccc",
+        "444544e70f42b112342cf81700e41768584bd09d"
+      ],
+      "gates": [
+        1,
+        2,
+        3
+      ],
+      "output_sha256": "cf23b1703035aed20048b567eb3b8484d2e7aae465b462f1d74cdcc76a312db9",
+      "adopted": 2,
+      "adopted_modules": [
+        "b",
+        "c"
+      ]
+    }
+  ],
+  "summary": {
+    "attempted": 6,
+    "valid": 6,
+    "verified": true,
+    "comparable": true,
+    "baseline": {
+      "median_elapsed_s": 66.740997,
+      "median_worker_window_s": 55.375829,
+      "median_agent_s": 39.0489,
+      "median_active_s": 36.034531,
+      "median_overlap_s": 3.014369,
+      "median_overlap_ratio": 0.054431,
+      "median_cross_batch_overlap_s": 0,
+      "median_ahead_s": 0,
+      "median_ci_overlap_s": 0,
+      "median_early_starts": 0,
+      "median_peak_workers": 2,
+      "median_avg_workers": 0.704986,
+      "median_avg_active_workers": 1.083652,
+      "median_peak_calls": 2,
+      "median_calls": 10,
+      "median_writes": 4,
+      "median_adopted": 0,
+      "median_test_runs": 10,
+      "median_duplicate_writes": 0,
+      "median_duplicate_dispatches": 0,
+      "median_failed_calls": 0,
+      "median_failed_tests": 0
+    },
+    "candidate": {
+      "median_elapsed_s": 50.096235,
+      "median_worker_window_s": 37.271251,
+      "median_agent_s": 39.077261,
+      "median_active_s": 15.071153,
+      "median_overlap_s": 12.02753,
+      "median_overlap_ratio": 0.322948,
+      "median_cross_batch_overlap_s": 12.02753,
+      "median_ahead_s": 12.038079,
+      "median_ci_overlap_s": 0,
+      "median_early_starts": 2,
+      "median_peak_workers": 3,
+      "median_avg_workers": 1.049064,
+      "median_avg_active_workers": 2.592851,
+      "median_peak_calls": 3,
+      "median_calls": 10,
+      "median_writes": 4,
+      "median_adopted": 2,
+      "median_test_runs": 12,
+      "median_duplicate_writes": 0,
+      "median_duplicate_dispatches": 0,
+      "median_failed_calls": 0,
+      "median_failed_tests": 0
+    },
+    "speedup": 1.332256,
+    "elapsed_change_pct": -24.939
+  }
+}

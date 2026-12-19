@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import metrics, paos, recovery, testgate
+from . import metrics, paos, pipeline, recovery, testgate
 from .codex import capture_usage
 from .checks import run_test
 from .config import configured_commands, require
@@ -120,13 +120,20 @@ class Engine:
 
     def turn(self, j, repo, role, prompt, writable=False, check=None):
         check = check or j.check
+        # Module reservations include preparation, the call and local tests.
+        if role.startswith("module-"):
+            return self._turn(j, repo, role, prompt, writable, check)
+        with pipeline.slot(self, check):
+            return self._turn(j, repo, role, prompt, writable, check)
+
+    def _turn(self, j, repo, role, prompt, writable, check):
         with self._ledger:
             check()
             used = j.data.get("turns", 0)
             if "pool" in self.p:
                 require(used < self.p["pool"]["max_turns"], "Turn budget exhausted")
             worker = role.startswith("module-")
-            if worker:
+            if worker and "target_batch" not in j.data:
                 peak = max(j.data["peak_workers"], self._active_workers + 1)
                 j.update(turns=used + 1, peak_workers=peak)
                 self._active_workers += 1
@@ -160,7 +167,7 @@ class Engine:
                                              lambda tid: j.bind(slot, tid), check,
                                              self.p["turn_minutes"] * 60)
         finally:
-            if worker:
+            if worker and "target_batch" not in j.data:
                 with self._ledger:
                     self._active_workers -= 1
         check()
@@ -227,6 +234,8 @@ class Engine:
 
     def begin_work(self, j, repo, task, job):
         d = j.data
+        if self.is_paos and pipeline.active(self):
+            self.pipeline.capacity.set_limit(json.loads(job)["brief"]["agent_limit"])
         base = d["base"]
         self.guard(j)
         require(self.api.ci(base, "push", d["initial_ci"], self.base_branch), "Main CI changed")
@@ -246,7 +255,7 @@ class Engine:
         require(reply == ticket, "Worker did not confirm exact assignment")
         repo.assert_clean(head)
 
-    def assignment(self, j, task, brief):
+    def assignment(self, j, task, brief, *, target=None):
         n, base = j.n, j.data["base"]
         previous = {}
         if n > self.p["first"]:
@@ -261,7 +270,8 @@ class Engine:
         if "modules" in task:
             task = task | {"modules": [{k: v for k, v in m.items() if k not in ("tests", "acceptance")}
                                        for m in task["modules"]]}
-        job = json.dumps({"task": task, "batch": n, "repo": self.p["repo"], "base": base,
+        job = json.dumps({"task": task, "batch": n if target is None else target,
+                          "repo": self.p["repo"], "base": base,
                           "project_context": self.p.get("context", ""),
                           "previous_verified_handover": previous,
                           "minutes": self.p["minutes"], "brief": brief},
@@ -637,7 +647,7 @@ class Engine:
         first = p["first"]
         require(first <= through < first + len(p["tasks"]), "Outside configured range")
         base = p["revision"]
-        with lock(self.root):
+        with lock(self.root), pipeline.campaign(self, through) as ahead:
             for n in range(first, through + 1):
                 j = Journal(self.root, n)
                 d = j.data
@@ -650,6 +660,8 @@ class Engine:
                         original = history["prior"]["base"]
                     require(d["plan"] == p["digest"] and original == base,
                             "Existing claim belongs to another mandate")
+                    if ahead:
+                        ahead.observe(j)
                     if d["phase"] == "complete":
                         base = d["merged"]
                         print(f"#{n} already complete", flush=True)
@@ -670,8 +682,11 @@ class Engine:
                             self.check_evidence(j)
                         recovery.charge(j, p, manual)
                     else:
-                        j.claim(plan=p["digest"], base=base, deadline=time.time() + p["minutes"] * 60,
-                                branch=f"relay/batch-{n}-{base[:10]}", metrics_schema=1)
+                        budget = ahead.intake(n) if ahead else {}
+                        j.check()
+                        j.claim(plan=p["digest"], base=base,
+                                deadline=time.time() + p["minutes"] * 60 - budget.pop("spent_s", 0),
+                                branch=f"relay/batch-{n}-{base[:10]}", metrics_schema=1, **budget)
                     try:
                         self._attempt(j, p["tasks"][n-first], base, resumed)
                         base = j.data["merged"]
@@ -701,6 +716,9 @@ class Engine:
                     self.api.observe_ci = observe
                 if hasattr(self.api, "check"):
                     self.api.check = check
+                ahead = pipeline.active(self)
+                if ahead and ahead.peak > j.data["pipeline"]["peak_slots"]:
+                    j.update(pipeline=j.data["pipeline"] | {"peak_slots": ahead.peak})
 
     def _execute_batch(self, j, task, base, resumed):
         d = j.data
