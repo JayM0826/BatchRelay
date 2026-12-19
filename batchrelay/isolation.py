@@ -1,10 +1,12 @@
 """Private module clones and deterministic, coordinator-only integration."""
 
+from copy import copy
+from functools import partial
 import os
 from pathlib import Path
 import unicodedata
 
-from .vcs import Repo, _ref, _require, _safe_path, _sha
+from .vcs import Repo, _plain, _recovery_checkout, _ref, _require, _safe_path, _sha
 
 
 def _separate(parent: Repo, path: Path) -> None:
@@ -21,13 +23,21 @@ def _independent(child: Repo) -> None:
                  "Shared or overridden module Git metadata")
 
 
+def _pinned_reader(repo: Repo) -> Repo:
+    # Even a clean git status may refresh the shared index. An optional lock
+    # from another clone would make a pipeline checkout look interrupted.
+    reader = copy(repo)
+    reader._run = partial(repo._run, "--no-optional-locks")
+    return reader
+
+
 def module_repo(parent: Repo, path: Path, name: str, base: str) -> Repo:
     """Clone the pinned local feature, including integrated unpublished waves."""
     _separate(parent, path)
     _ref(name)
     branch = "module/" + name
     _require(branch.casefold() != parent.branch.casefold(), "Duplicate module branch")
-    parent.assert_clean(base)
+    _pinned_reader(parent).assert_clean(base)
     child = Repo(path, str(parent.path), parent.branch)
     child._clone()  # --no-hardlinks, --no-checkout
     _independent(child)
@@ -83,6 +93,63 @@ def integrate(parent: Repo, child: Repo, base: str, head: str, allowed: list[str
               root: str | None = None) -> str:
     """Replay exactly one scoped change on the coordinator's clean feature tip."""
     return _replay(parent, child, base, head, allowed, parent, root)
+
+
+def synchronize(parent: Repo, source: Repo, child: Repo, base: str, head: str,
+                allowed: list[str], directory: Path, name: str, check) -> tuple[Repo, str]:
+    """Replay an early module in a fresh clone of the admitted batch for retesting."""
+    from .config import paths
+    from .graph import _DEVICE, _ID, _scope
+
+    check()
+    paths(allowed)
+    _scope(allowed)
+    _require(type(name) is str and _ID.fullmatch(name) and not _DEVICE.fullmatch(name)
+             and child.branch == "module/" + name, "Unexpected pipeline module")
+    current = parent._head
+    for pin in (base, head, current):
+        _require(type(pin) is str, "Missing pipeline revision")
+        _sha(pin)
+
+    try:
+        _require(isinstance(directory, (str, Path)) and ".." not in Path(directory).parts,
+                 "Invalid pipeline directory")
+        target = Path(directory).absolute() / name
+        for path in (*reversed(target.parents), target):
+            _plain(path)
+        inputs = (parent, source, child)
+        for i, repo in enumerate(inputs):
+            _separate(repo, target)
+            for peer in inputs[:i]:
+                _separate(repo, peer.path)
+            _recovery_checkout(repo.path)
+            _independent(repo)
+        source, child = map(_pinned_reader, (source, child))
+
+        def check_snapshot():
+            source.assert_clean(base)
+            _require(source._run("rev-parse", _ref(source.base)) == base,
+                     "Pipeline snapshot baseline changed")
+
+        check_snapshot()
+        check()
+        fresh = module_repo(parent, target, name, current)
+        # Unlike replay inside a dynamic region, the previous batch base
+        # must be an ancestor of this exact new tip. Never fetch into parent.
+        check()
+        tip = _replay(fresh, child, base, head, allowed, source, None)
+        check()
+        delta = _delta(child, base, head)
+        _scope(delta[1::2])
+        _require(fresh._run("show", "-s", "--format=%P", tip) == current
+                 and _delta(fresh, current, tip) == delta, "Pipeline delta changed")
+        check_snapshot()
+        _check_source(fresh, child, base, head, source)
+        _pinned_reader(parent).assert_clean(current)
+        fresh.assert_clean(tip)
+        return fresh, tip
+    except OSError:
+        raise RuntimeError("Cannot verify pipeline checkout") from None
 
 
 def _check_source(parent, child, base, head, origin):

@@ -6,11 +6,11 @@ import re
 from threading import Event
 import time
 
-from . import context, paos
+from . import context, paos, pipeline
 from .config import require
 from .context import Context, publishable
 from .graph import ancestors, barriers, dispatch_order, schedule, waves
-from .isolation import integrate, module_repo, stage_dependencies
+from .isolation import integrate, module_repo, stage_dependencies, synchronize
 from .resources import available
 
 
@@ -20,7 +20,7 @@ def _span(j, kind, **fields):
 
 
 def _worker(engine, j, parent, store, module, base, predecessors, cancel, *,
-            wave, directory, inputs):
+            wave, directory, inputs, prepared=None):
     started = time.monotonic()
     name = module["id"]
 
@@ -34,7 +34,14 @@ def _worker(engine, j, parent, store, module, base, predecessors, cancel, *,
     receipts = {p: store.get("module-" + p, j.data["receipts"][p])
                 for p in predecessors if p not in inputs}
     with _span(j, "prepare", module=name, wave=wave):
-        child = module_repo(parent, directory / name, name, base)
+        if prepared:
+            require(not inputs and not predecessors and parent._head == base,
+                    "Early module must be an independent root")
+            source, original, prior = prepared
+            child, head = synchronize(parent, source, original, prior["base"], prior["head"],
+                                      module["allowed"], directory, name, check)
+        else:
+            child = module_repo(parent, directory / name, name, base)
         if inputs:
             replay = []
             for key in predecessors:
@@ -62,10 +69,13 @@ def _worker(engine, j, parent, store, module, base, predecessors, cancel, *,
               + guidance + json.dumps(payload, ensure_ascii=False))
     if engine.is_paos:
         prompt += "\n" + paos.WORK_RULES + "\nThe integrator owns all three checkpoint records."
-    report = engine.writer(j, child, "module-" + name, prompt, check)
-    require(report["status"] == "ready", "Module blocked: " + name)
-    check()
-    head = child.commit("Implement module " + name, module["allowed"])
+    if prepared:
+        report = prior["report"]
+    else:
+        report = engine.writer(j, child, "module-" + name, prompt, check)
+        require(report["status"] == "ready", "Module blocked: " + name)
+        check()
+        head = child.commit("Implement module " + name, module["allowed"])
     child.assert_clean(head)
     commands = module.get("tests", [])
     for group, cmd in enumerate(commands, 1):
@@ -76,6 +86,8 @@ def _worker(engine, j, parent, store, module, base, predecessors, cancel, *,
     check()
     evidence = {"report": publishable(report), "passed": len(commands),
                 "base": base, "head": head, "seconds": round(time.monotonic() - started, 3)}
+    if prepared:
+        evidence.update(early_base=prior["base"], early_head=prior["head"])
     if policy.get("mode") == "compact":
         evidence["changes"] = context.change_summary(child.paths(base, head), module["allowed"])
     return child, head, evidence
@@ -192,8 +204,11 @@ def develop_modules(engine, j, repo, task):
         pool["max_agents"] = min(pool["max_agents"], brief["agent_limit"])
     deps = schedule(task["modules"])
     modules = {m["id"]: m for m in task["modules"]}
+    ahead = pipeline.active(engine)
+    prepared = ahead.take(j.n, modules) if ahead else {}
     reserve = 1 + int(engine.is_paos)
-    require(pool["max_turns"] - d["turns"] >= len(modules) + reserve, "Too few worker turns")
+    remaining = pool["max_turns"] - d["turns"] + len(prepared)
+    require(remaining >= len(modules) + reserve, "Too few worker turns")
     folder = d.get("module_folder", "modules")
     require(type(folder) is str and re.fullmatch(r"modules(?:-[0-9a-f]{8})?", folder),
             "Invalid module checkout directory")
@@ -202,6 +217,9 @@ def develop_modules(engine, j, repo, task):
     j.update(dependencies=deps, receipts={}, pool_limit=pool["max_agents"],
              peak_workers=d.get("peak_workers", 0))
     head, receipts = d["base"], {}
+    if ahead:
+        engine.guard(j)
+        ahead.start(j, repo, pool["max_agents"])
     groups = waves(deps)
     levels = {key: i for i, group in enumerate(groups, 1) for key in group}
     start = 0
@@ -218,16 +236,23 @@ def develop_modules(engine, j, repo, task):
             j.update(wave=level, ready=ready)
 
         def launch(name, cancel, inputs=None):
-            with _span(j, "module", module=name, wave=levels[name]):
+            def check():
+                j.check()
+                require(not cancel.is_set(), "Sibling module failed")
+
+            with (pipeline.slot(engine, check, modules[name].get("weight", 1)),
+                  _span(j, "module", module=name, wave=levels[name])):
                 child, _, evidence = _worker(
                     engine, j, repo, store, modules[name], base, ancestors(deps, name), cancel,
-                    wave=levels[name], directory=directory, inputs=inputs or {})
+                    wave=levels[name], directory=directory, inputs=inputs or {},
+                    **({"prepared": prepared[name]} if name in prepared else {}))
                 if dynamic:
                     evidence = store.put("checked-" + name, evidence)
                 return child, evidence
 
         pending = dispatch_order(region, modules, pool, deps)
-        results, peak = _dispatch(pool, pending, modules, pool["max_turns"] - d["turns"],
+        credit = sum(name in prepared for name in pending)
+        results, peak = _dispatch(pool, pending, modules, pool["max_turns"] - d["turns"] + credit,
                                   reserve, j.check, launch, metrics=getattr(j, "metrics", None),
                                   wave=wave, dag=deps if dynamic else None, levels=levels, guard=guard)
         engine.guard(j)
@@ -243,6 +268,9 @@ def develop_modules(engine, j, repo, task):
                                  modules[name]["allowed"], **options)
                 receipts[name] = store.put("module-" + name, evidence | {"integrated": head})
         j.mark("wave_integrated", integrated=head, receipts=dict(receipts))
+        if ahead:
+            j.update(pipeline=d["pipeline"] | {"adopted": [m for m in receipts if m in prepared],
+                                              "peak_slots": ahead.peak})
         if (any(modules[name].get("acceptance") for name in region)
                 or end == len(groups) and engine.p.get("test_policy", {}).get("early")):
             engine.early(j, repo, task, region)

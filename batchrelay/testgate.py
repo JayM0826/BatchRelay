@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from itertools import groupby
 from threading import Event, Lock
 
-from . import checks
+from . import checks, pipeline
 from .config import require
 
 
@@ -131,7 +131,7 @@ def run_groups(engine, j, repo, commands, *, scope="candidate", attempt=1,
         print(f"#{j.n} sandbox test {i}/{len(commands)}", flush=True)
         span = (recorder.span("test", scope=scope, group=i, attempt=attempt)
                 if recorder is not None else nullcontext())
-        with span:
+        with pipeline.slot(engine, check), span:
             # run_test creates one private scratch directory per call. Git
             # checks can update the index and must never race one another.
             options = {"read_only": True} if i in read_only else {}

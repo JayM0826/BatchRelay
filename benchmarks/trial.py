@@ -39,7 +39,7 @@ CONTEXT = "Use pure Python 3.11. Only int inputs are in scope. No dependencies."
 REPORTS = ("events.jsonl", "metrics.json", "timeline.json", "report.html")
 
 
-def seed(root, count):
+def seed(root, count, *, extra_checks=None):
     """Use the same pinned fixture and immutable oracle for every pool size."""
     src, origin = root / "seed", root / "origin.git"
     (src / "tests").mkdir(parents=True)
@@ -66,6 +66,11 @@ class TestClamp(unittest.TestCase):
                 expected = -{i} if value < -{i} else {i} if value > {i} else value
                 self.assertEqual(result, expected)
 """, encoding="utf-8", newline="\n")
+
+    for i, checks in (extra_checks or {}).items():
+        require(type(i) is int and 1 <= i <= count, "Unknown fixture")
+        with (src / "tests" / f"test_m{i}.py").open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(checks)
 
     def git(*args):
         cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
