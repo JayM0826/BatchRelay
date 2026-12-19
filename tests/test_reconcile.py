@@ -1,8 +1,10 @@
 """Reproduce a documentation advance against real, local Git repositories."""
+import errno
 from pathlib import Path
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from batchrelay import paos
 from batchrelay.isolation import _delta
@@ -70,9 +72,42 @@ class ReconciliationPolicy(unittest.TestCase):
             check_anchors(folder, 12, branch, base, impl)
 
 
+def _cleanup_checkout(folder):
+    """Retry only a late entry in a disposable Git directory after the test."""
+    for delay in (0.05, 0.15, 0.4):
+        try:
+            folder.cleanup()
+            return
+        except OSError as exc:
+            if exc.errno != errno.ENOTEMPTY or Path(exc.filename or "").name != ".git":
+                raise
+            time.sleep(delay)
+    folder.cleanup()  # A persistent failure must still fail the suite.
+
+
+class FixtureCleanup(unittest.TestCase):
+    @patch("time.sleep")
+    def test_only_transient_git_directory_races_are_retried(self, sleep):
+        folder = Mock()
+        late = OSError(errno.ENOTEMPTY, "not empty", ".git")
+        folder.cleanup.side_effect = [late, None]
+        _cleanup_checkout(folder)
+        self.assertEqual(folder.cleanup.call_count, 2)
+        sleep.assert_called_once()
+        for error, attempts in ((late, 4), (OSError(errno.ENOTEMPTY, "not empty", "src"), 1),
+                                (OSError(errno.EACCES, "denied", ".git"), 1)):
+            folder.cleanup.reset_mock()
+            folder.cleanup.side_effect = error
+            with self.assertRaises(OSError):
+                _cleanup_checkout(folder)
+            self.assertEqual(folder.cleanup.call_count, attempts)
+
+
 class Rebuild(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(_cleanup_checkout, folder)
+        self.root = Path(folder.name).resolve()
         self.seed = self.root / "seed"
         self.seed.mkdir()
         self.git = Repo(self.seed, str(self.seed), "main")._run
