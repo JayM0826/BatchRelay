@@ -1,6 +1,13 @@
 {
   "schema": 1,
   "description": "Live Codex, real local Git and sandbox tests. Offline GitHub stand-in. One pair per fixture. Discard incomplete pairs for timing.",
+  "initial_baseline_console_excerpt": [
+    "#2 tested",
+    "#2 reviewing",
+    "#2 reviewed",
+    "#2 reviewed",
+    "RuntimeError: Review did not approve"
+  ],
   "initial": {
     "baseline": {
       "version": "0.5.0",
