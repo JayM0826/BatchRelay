@@ -105,10 +105,10 @@ def barriers(groups, modules, pool):
 
     Indices are one-based graph depths. The final boundary is implicit.
     """
-    # A single lane cannot overlap dependency levels. Avoid staging the
-    # growing prefix of a linear chain in each successor's private clone.
-    if (not pool.get("dynamic") or pool.get("max_agents") == 1
-            or all(len(group) == 1 for group in groups)):
+    # Avoid staging a growing prefix when there is no possible overlap.
+    # Keep a joint acceptance region intact even on a single lane.
+    serial = pool.get("max_agents") == 1 or all(len(group) == 1 for group in groups)
+    if not pool.get("dynamic") or (serial and not any(m.get("acceptance") for m in modules.values())):
         return list(range(1, len(groups)))
     result, prior = [], []
     for level, group in enumerate(groups, 1):
